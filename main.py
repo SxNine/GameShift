@@ -25,7 +25,7 @@ WIN = os.name == 'nt'
 MIB = 1024**2
 STATE = Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'GameShiftGlass'
 DEFAULTS = {'ssd': r'C:\Games', 'hdd': r'D:\Games', 'extra': [r'D:\NY_games'],
-            'threads': 2, 'full': True, 'wall': True, 'shade': 42, 'bend': 100, 'depth': 100, 'glint': 100, 'angle': 48}
+            'threads': 2, 'full': True, 'wall': True, 'shade': 42, 'bend': 100}
 JUNCTION = 0xA0000003
 SYMLINK = 0xA000000C
 PREFIX = '.gameshift-'
@@ -1365,9 +1365,6 @@ class App:
                 cfg={k:body[k] for k in DEFAULTS}
                 require(cfg['threads'] in (1,2,4,8,16) and type(cfg['threads']) is int
                         and type(cfg['bend']) is int and 0<=cfg['bend']<=160
-                        and type(cfg['angle']) is int and 0<=cfg['angle']<=55
-                        and type(cfg['depth']) is int and 20<=cfg['depth']<=180
-                        and type(cfg['glint']) is int and 0<=cfg['glint']<=160
                         and type(cfg['shade']) is int and 15<=cfg['shade']<=80
                         and type(cfg['full']) is bool and type(cfg['wall']) is bool,'Ошибка параметров.')
                 require(isinstance(cfg['extra'],list) and len(cfg['extra'])<=25,'Слишком много папок.')
@@ -1999,67 +1996,6 @@ select option{background:#18283e;color:white}
 @media(max-width:890px){#demoLines{width:37px}#demoLines .button-face{padding:0}#demoLines .hideMobile{display:none}}
 @media(max-width:470px){html[data-shell=web] .ops>*+*{margin-left:5px}}
 @media(max-width:348px){html[data-shell=web] .brand .logo{display:none}}
-/* Only tint and residual light are painted by CSS. The virtual pane below
-   each element provides its actual refraction and directional highlights. */
-:root{--ink:#f7fbff;--muted:#d0dfec;--line:#c9e6ff1b;--blue:#8adeff;--mint:#84f7d8}
-body{font-family:"Segoe UI Variable Text","Segoe UI",Arial,sans-serif}
-body:after{box-shadow:inset 0 0 3px #def2ff26}
-.brand{font-weight:680;letter-spacing:-.92px}.brand b{color:#abddff}
-.logo{background:radial-gradient(ellipse at 29% 0%,#d1ffffa8,transparent 38%),linear-gradient(145deg,#59ddff,#1984f3 51%,#6958ee);box-shadow:inset 0 1px 3px #fff9,inset 0 -3px 6px #cbddff7a,0 5px 16px #04275a55}
-.disks{gap:18px}
-.disks .disk{border:0;border-radius:33px;padding:21px 24px;
- background:radial-gradient(120% 126% at 2% 0%,rgba(var(--tint),.32),transparent 79%),
-            radial-gradient(92% 120% at 101% 110%,rgba(var(--tint),.22),transparent 82%),
-            linear-gradient(126deg,rgba(var(--base),.4),rgba(var(--base),.17));
- box-shadow:inset 0 1px 5px rgba(var(--crown),.19),inset 0 -4px 11px rgba(var(--tint),.13),0 11px 22px -12px #020d25a6}
-.disks .disk:after{background:radial-gradient(ellipse 70% 37% at 33% -10%,rgba(var(--crown),.52),transparent),radial-gradient(ellipse 44% 17% at 71% 108%,rgba(var(--crown),.5),transparent);opacity:.5}
-.disk:before{background:radial-gradient(200px circle at var(--mx,20%) var(--my,12%),rgba(var(--crown),.14),transparent 100%)}
-.disks .disk[aria-pressed=true],.disks .disk.running,.disks .disk:hover{box-shadow:inset 0 1px 6px rgba(var(--crown),.44),inset 0 -4px 12px rgba(var(--tint),.34),0 7px 25px -10px rgba(var(--tint),.64)}
-.disk .driveName svg{border-radius:13px;width:38px;height:38px;padding:7px;top:0;background:linear-gradient(145deg,rgba(var(--crown),.16),rgba(var(--tint),.12));color:var(--c);box-shadow:inset 0 1px 2px rgba(var(--crown),.55),inset 0 -2px 6px rgba(var(--tint),.17),0 3px 9px #0e1e3822}
-.driveName,.pathLabel{padding-left:49px}.driveName{font-weight:620}.free{margin-top:17px;font-weight:580;letter-spacing:-1.6px}
-.free span{font-size:.54em;letter-spacing:-.3px}.capacity{font-size:13px;color:#ebf6ffdf}
-.dial{width:85px;height:85px}.dial:before{content:'';position:absolute;inset:5px;border-radius:50%;background:radial-gradient(ellipse at 41% 30%,rgba(var(--crown),.15),rgba(var(--base),.26) 72%);box-shadow:inset 0 0 12px rgba(var(--base),.28)}
-.dial strong,.dial span{position:relative}.dial svg{stroke-width:6.25px}.dial .arc{filter:drop-shadow(0 1px 3px rgba(var(--tint),.55))}
-.search,.modes{box-shadow:inset 0 1px 4px #d1edff24,0 5px 15px -6px #000c253b;background:linear-gradient(145deg,#22538932,#00133144)}
-.modes:before{background:linear-gradient(155deg,#8cdcff40,#3e8eff26 63%,#92d8ff3b);box-shadow:inset 0 1px 3px #eef9ff6b,inset 0 -2px 4px #9accff44,0 1px 5px #06133849}
-#library{background:linear-gradient(136deg,#08193569,#070e225e);border-radius:31px;box-shadow:inset 0 1px 4px #d4efff27,inset 0 -3px 8px #9ecaff14,0 13px 28px -17px #030e26cc}
-#library .labels{padding-top:17px;padding-bottom:9px;color:#d9ecffe3;font-size:12px}
-#library .row{border-radius:20px;min-height:77px}
-#library .row:hover,#library .row:focus-within{background:linear-gradient(100deg,#a3d8ff12,#e7f7ff14)}
-#library .cover{box-shadow:0 3px 8px #020c212b,inset 0 1px 3px #fff2}
-#library .path{color:#daeaffc7}.size{font-variant-numeric:tabular-nums}.unknown{opacity:.55}
-#library .tag{font-size:12px;line-height:24px;padding:0 10px;border-radius:99px;background:#a9d8ff0b}
-#library .tag:before{box-shadow:0 0 7px currentColor}
-#library.compactSizes .size,#library.compactSizes .labels>span:nth-child(2){display:none}
-@media(min-width:701px){#library.compactSizes .grid{grid-template-columns:minmax(0,1fr) minmax(112px,19%) 144px}}
-.glassbtn:before{
- background:radial-gradient(ellipse at 77% 135%,rgba(var(--ray),.57),transparent 55%),
-            radial-gradient(ellipse at 9% -28%,rgba(var(--ray),.49),transparent 54%),
-            linear-gradient(147deg,rgba(var(--tone),.58),rgba(var(--deep),.56) 57%,rgba(var(--tone),.51));
- box-shadow:inset 0 2px 5px rgba(var(--ray),.21),inset 0 -3px 6px rgba(var(--tone),.31),
-            0 4px 9px #02061739,0 0 10px rgba(var(--tone),.08);filter:blur(.63px)
-}
-.glassbtn:after{opacity:calc(.49 * var(--glint,1));filter:blur(1px)}
-.button-wrap .move{min-width:118px;height:40px}
-.button-wrap .move.up{--tone:43,161,255;--deep:10,92,196;--ray:145,230,255}
-.button-wrap .move.down{--tone:2,193,166;--deep:2,103,103;--ray:125,255,219}
-.button-wrap .move[data-tone="2"]{--tone:145,112,255;--deep:82,47,181;--ray:221,200,255}
-.button-face:after{background:linear-gradient(var(--angle-2),transparent 31%,#ffffff22 49%,transparent 65%) 0% 50% / 230% 160% no-repeat}
-.button-wrap .glassbtn:hover:not(:disabled){transform:translateX(var(--pull,0)) scale(.986)}
-.glassbtn:hover:not(:disabled):before{filter:blur(.56px) brightness(1.13) saturate(1.15)}
-.button-wrap .glassbtn:active:not(:disabled){transform:translateY(1px) scale(.964,.92)}
-.lite .disk{backdrop-filter:saturate(132%) blur(1px)}
-.lite #library{background:linear-gradient(145deg,#071d3b88,#0c102898);backdrop-filter:blur(4px) saturate(123%)}
-dialog,dialog.planning{background:radial-gradient(ellipse at 10% -19%,#319bff32,transparent 54%),linear-gradient(145deg,#112444df,#080e21ea);box-shadow:inset 0 1px 3px #e6f4ff4a,inset 0 -3px 9px #a0caff19,0 23px 65px #02061780;border:1px solid #d5edff33;border-radius:29px;backdrop-filter:blur(24px) saturate(138%)}
-dialog::backdrop{background:#01071938;backdrop-filter:blur(2px)}
-dialog.settings{width:min(540px,94%)}.tuning input{accent-color:#80d2ff}
-.budgets>div{background:linear-gradient(125deg,#2c8aba20,#446eca12)}
-.candidate.picked{background:linear-gradient(120deg,#2692e533,#4197ff16)}
-.candidate .measure{color:#c6def2}
-@media(max-width:1110px){.disks .disk{padding:18px}.dial{width:72px;height:72px}.volumeRight{flex-basis:72px}.capacity{font-size:12px}}
-@media(max-width:890px){.button-wrap .move{min-width:101px}#library.compactSizes .grid{grid-template-columns:minmax(0,1fr) 114px 112px}}
-@media(max-width:700px){.disks{gap:12px}.disks .disk{padding:16px 21px}.free{margin-top:9px}.dial{width:69px;height:69px}#library.compactSizes .grid{grid-template-columns:1fr auto auto}.row .where{white-space:nowrap}#library .tag{padding:0 4px}}
-@media(prefers-reduced-motion:reduce){.button-wrap .glassbtn:active:not(:disabled){transform:none}}
 </style></head>
 <body>
 <canvas id="bg"></canvas><canvas id="optics"></canvas><canvas id="lite" hidden></canvas><div id="dark"></div>
@@ -2152,92 +2088,66 @@ fallbackArt.counter=0;
 precision highp float;
 uniform vec2 res,point,texels;
 uniform vec4 box,crop,profile,material;
-uniform float rad,scale,inclination;
+uniform float rad,scale;
 uniform sampler2D wide,soft;
-
 float luma(vec3 x){return dot(x,vec3(.2126,.7152,.0722));}
-// Cross-section from the outer rim (t=0) to the plane (t=1).
-// Return height in bevel widths and the derivative dh/dt.
-vec2 section(float t,bool lip){
- float u=1.-t, u2=u*u;
- float h=sqrt(sqrt(max(0.,1.-u2*u2)));
- float slope=u2*u/max(.00001,h*h*h);
- if(lip){
-  float w=t*t*t*(10.+t*(-15.+6.*t));
-  float dw=30.*t*t*u2;
-  slope=slope*(1.-2.*w)+(1.-2.*h)*dw;
-  h=mix(h,1.-h,w);
- }
- return vec2(h,slope);
+// Flat pane, rapidly increasing curvature in the last part of the bevel.
+// Remap along the edge so a horizontal stripe bends up near either side.
+float roll(float dist,float width){
+ float t=clamp(1.-dist/max(width,.01),0.,1.);
+ return t*t/(2.25-1.25*t);
+}
+// Monotone approach to the far end of each scanline, no repeated texels.
+float insetShift(float a,float room){
+ float t=clamp(room/max(.01,2.1*a),0.,1.);
+ return a*t*(2.-t);
 }
 void main(){
  vec2 pos=vec2(gl_FragCoord.x,res.y-gl_FragCoord.y);
  vec2 p=(pos-box.xy)/scale,halfSize=box.zw/scale;
  float r=rad/scale;
- vec2 q=abs(p)-halfSize+r,corner=max(q,0.);
- float d=r-length(corner)-min(0.,max(q.x,q.y));
- float k=material.w;
- bool frame=k<.5,lip=k>4.5;
- float width=min(profile.x,min(halfSize.x,halfSize.y));
- if(d<-.7/scale||(frame&&d>width+.1))discard;
- vec2 texPerPx=max(.001*vec2(1.),texels*crop.zw/res);
- vec2 inset=min(.5*res,max(vec2(.5),.501/texPerPx));
- vec2 at=pos;
- float t=clamp(d/width,0.,1.);
- float spec=0.,edge=0.,nearLight=0.;
- if(t<1.){
-  // Outward direction of the rounded rectangle. At a corner the normal rotates.
-  float axis=smoothstep(-1.,1.,q.x-q.y);
-  vec2 normals=mix(vec2(axis,1.-axis),corner,smoothstep(.0,1.3,length(corner)));
-  vec2 dir=normalize(normals+vec2(.000001))*sign(p);
-  vec2 surface=section(t,lip);
-  vec3 n=normalize(vec3(dir*surface.y,1.));
-  // At zero tilt this is orthographic Kube refraction. For a raking
-  // view, project the incident slope along the local tangent. Subtract
-  // the flat pane's optical path so the wallpaper stays registered.
-  vec2 slope=lip?vec2(0.):vec2(.47,.883)*inclination;
-  slope-=dir*dot(slope,dir);
-  // Only the tangent component that projects onto the glass plane
-  // reaches the rolled edge. Compare it with the flat face at full tilt.
-  vec2 incidentSlope=slope*(n.z*n.z);
-  vec3 incoming=normalize(vec3(incidentSlope,-1.));
-  vec3 ray=refract(incoming,n,1./1.5);
-  vec3 flatRay=refract(normalize(vec3(slope,-1.)),vec3(0.,0.,1.),1./1.5);
-  float thickness=profile.y+width*surface.x;
-  vec2 offset=thickness*(ray.xy/max(.001,-ray.z)-incidentSlope)
-       -(profile.y+(lip?0.:width))*(flatRay.xy/(-flatRay.z)-slope);
-  float limit=min(halfSize.x,halfSize.y)*.87;
-  offset*=material.y;
-  offset*=min(1.,limit/max(.001,length(offset)));
-  vec2 lo=box.xy-box.zw+.5, hi=box.xy+box.zw-.5;
-  at=clamp(at+offset*scale,lo,hi);
-  vec2 delta=(point-pos)/scale;
-  nearLight=exp(-dot(delta,delta)/(k>=3.?9200.:57000.));
-  vec2 source=normalize(vec2(-.52,-.89)+.62*nearLight*delta/max(1.,length(delta)));
-  float facing=dot(dir,source);
-  float shine=pow(max(0.,facing),4.)+.69*pow(max(0.,-facing),5.);
-  float tilt=length(n.xy);
-  float rim=exp(-max(0.,d)/1.08);
-  float shoulder=pow(max(0.,1.-abs(n.z-.56)),6.);
-  edge=tilt*tilt;
-  spec=profile.w*(.14+.86*shine+.22*nearLight)*
-      (.68*rim+.235*edge+.12*shoulder)*(1.+material.z*.26*nearLight);
- }
- // Limit bilinear sampling to the window. Soft taps have a wider footprint.
- at=clamp(at,inset,res-inset);
+ vec2 distanceXY=halfSize-abs(p);
+ vec2 q=r-distanceXY;
+ float d=r-length(max(q,0.))-min(0.,max(q.x,q.y));
+ bool frame=material.w<.5;
+ bool small=material.w>2.5;
+ if(d<-.6/scale || (frame&&d>profile.x))discard;
+ vec2 g=.5*(q+sqrt(q*q+vec2(4.)));
+ vec2 normal=normalize(sign(p)*g+vec2(.0001));
+ vec2 delta=(point-pos)/scale;
+ float nearLight=exp(-dot(delta,delta)/(small?4900.:30000.));
+ vec2 width=min(halfSize,vec2(profile.x));
+ vec2 reach=min(halfSize*.76,profile.yw*material.y);
+ // Inverse mapping in two successive shears. No scale or pointer zoom.
+ float sy=insetShift(reach.y*roll(distanceXY.x,width.x),halfSize.y-p.y);
+ float sx=insetShift(reach.x*roll(halfSize.y-abs(p.y+sy),width.y),halfSize.x-p.x);
+ // Bilinear taps must also stay inside the client area on scaled desktops.
+ vec2 density=texels*crop.zw/res;
+ vec2 inset=min(.5*res,max(vec2(.5),.501/max(density,vec2(.001))));
+ vec2 at=clamp(pos+scale*vec2(sx,sy),inset,res-inset);
  vec2 uv=crop.xy+crop.zw*at/res;
- vec2 room=min(at,res-at)*texPerPx;
+ vec2 room=min(at,res-at)*density;
+ vec3 detail=texture2D(wide,uv).rgb;
+ // The soft map covers the desktop. Never use its wide kernel at a window edge.
  float safe=smoothstep(30.,46.,min(room.x,room.y));
- vec3 raw=texture2D(wide,uv).rgb;
- vec3 glass=mix(raw,texture2D(soft,uv).rgb,profile.z*safe*(1.-.84*edge));
+ float bevel=roll(d,profile.x);
+ float diffuse=profile.z*(1.-.78*bevel)*safe;
+ vec3 glass=mix(detail,texture2D(soft,uv).rgb,diffuse);
  float lum=luma(glass);
- glass=mix(vec3(lum),glass,1.+(frame?0.:.21)+.36*edge);
- glass=mix(glass,vec3(.012,.039,.102),material.x*(1.-.43*edge));
- if(!frame)glass*=1.-.42*smoothstep(.35,.91,lum);
- // A separate specular field leaves the middle clear even on a dark wallpaper.
- glass+=vec3(.86,.95,1.)*spec+vec3(.15,.43,.70)*(.07+.07*nearLight)*edge;
- float alpha=smoothstep(-.55,1.15,d*scale);
- if(frame)alpha*=1.-smoothstep(.82,1.,t);
+ glass=mix(vec3(lum),glass,frame?1.:1.26);
+ float shade=material.x*(1.-.27*bevel);
+ glass=mix(glass,vec3(.012,.039,.102),shade);
+ if(!frame)glass*=1.-.41*smoothstep(.33,.9,lum);
+ vec2 dir=delta/max(1.,length(delta));
+ float cosine=dot(normal,normalize(vec2(-.52,-.96)+.56*nearLight*dir));
+ float spec=.64*pow(max(cosine,0.),4.)+.4*pow(max(-cosine,0.),5.);
+ float edge=max(0.,d);
+ float glint=exp(-edge/(small?1.2:1.75));
+ float bloom=exp(-edge/(small?4.:8.));
+ glass+=vec3(.81,.94,1.)*((.085+spec)*(.53*glint+.17*bloom)
+            +(.065+.052*material.z)*nearLight*bevel);
+ if(!frame)glass+=vec3(.09,.24,.39)*(.09+.07*nearLight);
+ float alpha=frame?1.-smoothstep(.68,1.,d/profile.x):smoothstep(-.55,1.3,d*scale);
  gl_FragColor=vec4(clamp(glass,0.,1.)*alpha,alpha);
 }
 </script>
@@ -2367,7 +2277,7 @@ const light=(()=>{
    gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());
    gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,1,-1,-1,1,1,1]),gl.STATIC_DRAW);
    gl.enableVertexAttribArray(v);gl.vertexAttribPointer(v,2,gl.FLOAT,false,0,0);
-   for(const name of ['res','point','box','inclination','texels','crop','rad','scale','wide','soft','profile','material'])U[name]=gl.getUniformLocation(program,name);
+   for(const name of ['res','point','box','texels','crop','rad','scale','wide','soft','profile','material'])U[name]=gl.getUniformLocation(program,name);
    tex=[gl.createTexture(),gl.createTexture()];gl.uniform1i(U.wide,0);gl.uniform1i(U.soft,1);
    gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
    canvas.hidden=false;document.documentElement.classList.add('optical')
@@ -2412,7 +2322,6 @@ const light=(()=>{
   // Crop the same screen pixels for the ordinary background and the glass shader.
   const [u,v,du,dv]=uv;
   ctx.fillStyle=g.color;ctx.fillRect(0,0,W,H);
-  surfacePixels=null;
   ctx.drawImage(board.surface,-W*u/du,-H*v/dv,W/du,H/dv);
   if(!gl)return;
   if(canvas.width!==W||canvas.height!==H){canvas.width=W;canvas.height=H}
@@ -2446,10 +2355,8 @@ const light=(()=>{
   addEventListener('pageshow',connect);connect()
  }
  // Distances are CSS pixels. A flat central pane keeps the desktop registration exact.
- // [bevel width, glass thickness, diffusion, specular gain] in CSS units.
- const profiles=[[17,10,0,.82],[33,21,.44,1.02],[23,13,.89,.66],
-              [13,8,.43,.76],[13,7,.33,1.04],[9,4,.32,.82]];
- let forms=profiles,inclination=0;
+ // [curved zone, top/bottom bend, diffusion, side bend]
+ const forms=[[44,24,0,35],[62,29,.46,51],[46,16,.91,25],[17,7,.35,9],[15,5,.65,8]];
  const scroll=$('scroll');
  let shade=.42,strength=1,pressed=0,pressure=0,hover=null;
  let target=pointer,previous=0;
@@ -2463,21 +2370,8 @@ const light=(()=>{
    const r=el.getBoundingClientRect();
    if(r.bottom<0||r.top>innerHeight||r.right<0||!r.height||!r.width)continue;
    const kind=el.classList.contains('glassbtn')?4:el.id==='library'?2:el.classList.contains('panel')?1:3;
-   const radius=kind>=3?r.height*.5:(parseFloat(getComputedStyle(el).borderTopLeftRadius)||29);
+   const radius=kind>=3?r.height*.5:(el.id==='progress'?20:parseFloat(getComputedStyle(el).borderTopLeftRadius)||29);
    items.push([r.left,r.top,r.width,r.height,radius,kind])
-  }
-  // The selected capsule has its own raised lip and shallow concave centre.
-  const bar=$('filters');
-  if(bar.querySelector('.selected')){
-   const cs=getComputedStyle(bar,'::before'),r=bar.getBoundingClientRect();
-   const w=parseFloat(cs.width),h=parseFloat(cs.height);
-   if(w>0&&h>0&&r.bottom>0&&r.top<innerHeight){
-    let shift=parseFloat(bar.style.getPropertyValue('--pillX'))||4,stretch=1;
-    if(window.DOMMatrixReadOnly&&cs.transform!=='none'){
-     const mat=new DOMMatrixReadOnly(cs.transform);shift=mat.m41;stretch=mat.a
-    }
-    items.push([r.left+1+shift+w*(1-stretch)*.5,r.top+5,w*stretch,h,h/2,5])
-   }
   }
   // Draw the window first so it never covers the interior lenses.
   const radius=document.documentElement.classList.contains('zoomed')?0:12;
@@ -2486,7 +2380,7 @@ const light=(()=>{
  }
  function gpu(items){
   gl.disable(gl.SCISSOR_TEST);gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT);
-  gl.enable(gl.SCISSOR_TEST);gl.uniform2f(U.point,pointer[0]*ratio,pointer[1]*ratio);gl.uniform1f(U.inclination,inclination);
+  gl.enable(gl.SCISSOR_TEST);gl.uniform2f(U.point,pointer[0]*ratio,pointer[1]*ratio);
   // Only process a perimeter band for the window. Its centre uses the original background.
   const W=canvas.width,H=canvas.height;
   function region(x,y,w,h){
@@ -2509,86 +2403,73 @@ const light=(()=>{
   }
   gl.disable(gl.SCISSOR_TEST)
  }
- // Same virtual cross section as the shader. Cache one radius instead of
- // tracing identical rays on every frame in the CPU fallback.
- const radialMaps=new Map();
- function traceSection(t,width,depth,lip){
-  t=Math.min(1,Math.max(0,t));
-  const u=1-t;
-  let h=Math.sqrt(Math.sqrt(1-u**4)),slope=u**3/Math.max(.00001,h**3);
-  if(lip){
-   const w=t**3*(10+t*(-15+6*t)),dw=30*t*t*u*u;
-   slope=slope*(1-2*w)+(1-2*h)*dw;h+=(1-2*h)*w
+ // Canvas fallback uses just the visible background, sampled along the same
+ // curved rows and columns as WebGL. Use one draw for the flat central span.
+ const strip=document.createElement('canvas'),sctx=strip.getContext('2d');
+ function strips(start,end,halfBand,lo,hi,visit){
+  const first=Math.max(start,lo),last=Math.min(end,hi);
+  if(last<=first)return;
+  const band=Math.max(1,Math.min(halfBand,Math.floor((end-start)*.5)));
+  for(let a=first;a<last;){
+   const b=Math.min(last,a>=start+band&&a<end-band?end-band:a+(band>28&&ratio>1.3?2:1));
+   const t=Math.max(0,1-Math.min((a+b)*.5-start,end-(a+b)*.5)/band);
+   visit(a,b-a,t*t/(2.25-1.25*t));a=b
   }
-  const theta=Math.atan(slope),through=Math.asin(Math.sin(theta)/1.5);
-  return [(depth+h*width)*Math.tan(theta-through),Math.sin(theta)**2,Math.cos(theta),Math.sin(theta),depth+h*width]
  }
- function radialMap(k,width){
-  const key=k+'@'+width+'@'+forms[k][1];
-  if(radialMaps.has(key))return radialMaps.get(key);
-  if(radialMaps.size>28)radialMaps.clear();
-  const map=new Float32Array(257*5);
-  for(let i=0;i<=256;i++)map.set(traceSection(i/256,width,forms[k][1],k===5),5*i);
-  radialMaps.set(key,map);return map
+ function scan(dst,src,rows,i,n,lo,hi,bound,shift){
+  hi=Math.min(hi,bound);const end=hi,start=Math.max(lo,0);
+  if(end<=start)return;
+  if(shift<.04)shift=0;
+  let a=start;
+  function segment(b){
+   if(b<=a)return;
+   const map=x=>{
+    if(!shift)return x;
+    const t=Math.min(1,(hi-x)/(2.1*shift));
+    return Math.min(bound,x+shift*t*(2-t))
+   };
+   const s=map(a),length=map(b)-s;
+   if(length>0){
+    if(rows)dst.drawImage(src,s,i,length,n,a,i,b-a,n);
+    else dst.drawImage(src,i,s,n,length,i,a,n,b-a)
+   }
+   a=b
+  }
+  if(shift>1){
+   for(let j=4;j>0;j--)segment(Math.min(end,Math.round(hi-j*.525*shift)))
+  }
+  segment(end)
  }
- let surfacePixels=null,fallbackPixels=null;
  function software(items){
   const c=liteCtx;if(!c||!board)return;
   const W=bg.width,H=bg.height;
-  if(c.canvas.width!==W||c.canvas.height!==H){c.canvas.width=W;c.canvas.height=H;fallbackPixels=null}
-  if(!surfacePixels)surfacePixels=ctx.getImageData(0,0,W,H).data;
-  if(!fallbackPixels)fallbackPixels=c.createImageData(W,H);
-  const target=fallbackPixels.data,src=surfacePixels;
-  target.fill(0);
-  for(const [x,y,w,h,r,k] of items){
-   const f=forms[k],rx=w/2,ry=h/2,rad=Math.min(r,rx,ry),band=Math.min(f[0],rx,ry);
-   if(band<1)continue;
-   const lookup=radialMap(k,band),cx=x+rx,cy=y+ry;
-   const l=Math.max(0,Math.floor(x*ratio)),a=Math.max(0,Math.floor(y*ratio));
-   const b=Math.min(W,Math.ceil((x+w)*ratio)),end=Math.min(H,Math.ceil((y+h)*ratio));
-   const maxShift=.87*Math.min(rx,ry);
-   for(let j=a;j<end;j++){
-    const py=(j+.5)/ratio-cy,vy=Math.abs(py)-ry+rad;
-    const skip=vy<rad-band,mid=Math.floor((x+w-band)*ratio);
-    for(let i=l;i<b;i++){
-     if(skip&&i>=Math.ceil((x+band)*ratio)&&i<mid){i=mid-1;continue}
-     const px=(i+.5)/ratio-cx,vx=Math.abs(px)-rx+rad;
-     const dx=Math.max(0,vx),dy=Math.max(0,vy),dist=Math.sqrt(dx*dx+dy*dy);
-     const d=rad-dist-Math.min(0,Math.max(vx,vy));
-     if(d<-.5/ratio||d>=band)continue;
-     const nx=Math.sign(px)*(dist?dx/dist:Number(vx>vy));
-     const ny=Math.sign(py)*(dist?dy/dist:Number(vx<=vy));
-     const t=Math.max(0,d/band),slot=5*Math.round(256*t);
-     let ox=-nx*lookup[slot],oy=-ny*lookup[slot];
-     if(inclination&&k!==5){
-      const tilt=(.883*nx-.47*ny)*inclination;
-      const nz=lookup[slot+2],incident=tilt*nz*nz;
-      const z2=(2/3)/Math.sqrt(1+incident*incident),flat=(2/3)/Math.sqrt(1+tilt*tilt);
-      const c=z2*nz,eta=c-Math.sqrt(5/9+c*c);
-      const down=z2-eta*nz,thick=lookup[slot+4];
-      const normal=thick*eta*lookup[slot+3]/down;
-      const tangent=incident*thick*(z2/down-1)-tilt*(band+f[1])*(flat/Math.sqrt(5/9+flat*flat)-1);
-      ox=nx*normal-ny*tangent;oy=ny*normal+nx*tangent
-     }
-     const reach=Math.min(strength,maxShift/Math.max(.001,Math.sqrt(ox*ox+oy*oy)))*ratio;
-     const sx=Math.max(l,Math.min(b-1,W-1.001,i+ox*reach)),sy=Math.max(a,Math.min(end-1,H-1.001,j+oy*reach));
-     const ix=sx|0,iy=sy|0,fx=sx-ix,fy=sy-iy;
-     const p=4*(iy*W+ix),q=p+4*W,out=4*(j*W+i);
-     const edge=lookup[slot+1],facing=-.505*nx-.863*ny;
-     const spec=f[3]*(.14+.86*Math.max(0,facing)**4+.59*Math.max(0,-facing)**5)*
-      (.61*Math.exp(-Math.max(0,d)/1.08)+.20*edge+.095*(1-Math.abs(lookup[slot+2]-.56))**6);
-     const shadeAt=shade*(1-.43*edge);
-     const mix=Math.min(1,Math.max(0,.5+d*ratio))*Math.min(1,(1-t)*5);
-     for(let ch=0;ch<3;ch++){
-      const top=src[p+ch]+(src[p+ch+4]-src[p+ch])*fx;
-      const bottom=src[q+ch]+(src[q+ch+4]-src[q+ch])*fx;
-      target[out+ch]=(top+(bottom-top)*fy)*(1-shadeAt)+(ch===0?3:ch===1?10:26)*shadeAt+spec*(ch===0?219:ch===1?242:255)
-     }
-     target[out+3]=255*mix
-    }
+  if(c.canvas.width!==W||c.canvas.height!==H){c.canvas.width=W;c.canvas.height=H}
+  if(strip.width!==W||strip.height!==H){strip.width=W;strip.height=H}
+  c.clearRect(0,0,W,H);
+  for(const bounds of items){
+   const k=bounds[5],f=forms[k];
+   const [x,y,w,h,r]=bounds.slice(0,5).map(a=>Math.round(a*ratio));
+   if(!w||!h)continue;
+   const a=x+w,b=y+h;
+   const radius=Math.min(r,w/2,h/2),band=Math.round(f[0]*ratio);
+   c.save();c.beginPath();c.moveTo(x+radius,y);
+   c.arcTo(a,y,a,b,radius);c.arcTo(a,b,x,b,radius);
+   c.arcTo(x,b,x,y,radius);c.arcTo(x,y,a,y,radius);c.closePath();c.clip();
+   sctx.clearRect(x,y,w,h);
+   const dx=Math.min(w*.38,f[1]*ratio*strength),dy=Math.min(h*.38,f[3]*ratio*strength);
+   strips(y,b,band,0,H,(i,n,t)=>scan(sctx,bg,true,i,n,x,a,W,t*dx));
+   strips(x,a,band,0,W,(i,n,t)=>scan(c,strip,false,i,n,y,b,H,t*dy));
+   c.fillStyle='rgba(3,10,26,'+shade+')';
+   c.fillRect(x,y,w,h);
+   const rim=c.createLinearGradient(x,y,a,b);
+   rim.addColorStop(0,'#defaff');rim.addColorStop(.33,'#c7e6ff55');
+   rim.addColorStop(.68,'#b4d6ff23');rim.addColorStop(1,'#e1f8ffed');
+   c.strokeStyle=rim;
+   for(const [width,alpha] of [[15,.026],[7,.05],[3,.115],[1.5,.18]]){
+    c.lineWidth=width*ratio;c.globalAlpha=alpha;c.stroke()
    }
+   c.restore()
   }
-  c.putImageData(fallbackPixels,0,0)
  }
  function paint(now){
   scheduled=0;if(document.hidden)return;
@@ -2605,13 +2486,8 @@ const light=(()=>{
   if(Math.abs(pressure-pressed)<.012)pressure=pressed;
   const items=surfaces();
   if(gl)gpu(items);else software(items);
-  if((gl&&(pointer!==target||pressure!==pressed))||now<until)redraw()
+  if(gl&&(pointer!==target||pressure!==pressed))redraw()
  }
- let until=0;
- function follow(ms=450){if(!reduced){until=performance.now()+ms;redraw()}}
- document.addEventListener('transitionrun',e=>{
-  if(e.propertyName==='transform'&&e.target.matches('.glassbtn,.modes'))follow(520)
- });
  function redraw(){if(!scheduled)scheduled=requestAnimationFrame(paint)}
  const reduced=window.matchMedia('(prefers-reduced-motion: reduce)').matches;
  function reset(){
@@ -2642,11 +2518,7 @@ const light=(()=>{
  document.addEventListener('visibilitychange',resize);
  if(window.ResizeObserver)new ResizeObserver(resize).observe(document.querySelector('main'));
  canvas.addEventListener('webglcontextlost',()=>{fallback();resize()});
- function adjust(level,amount,depth=100,glint=100,angle=48){
-  inclination=Math.tan(Math.max(0,Math.min(55,angle))*Math.PI/180);
-  const thickness=Math.max(.2,Math.min(1.8,depth/100)),brightness=Math.max(0,Math.min(1.6,glint/100));
-  forms=profiles.map(([w,h,d,s])=>[w,h*thickness,d,s*brightness]);
-  document.documentElement.style.setProperty('--glint',brightness);
+ function adjust(level,amount){
   shade=level/100;strength=Number.isFinite(amount)?Math.min(1.6,Math.max(0,amount/100)):1;
   document.documentElement.style.setProperty('--shade',shade);redraw()
  }
@@ -2721,7 +2593,7 @@ const light=(()=>{
   }finally{URL.revokeObjectURL(url)}
  }
  function load(cfg){
-  adjust(cfg.shade,cfg.bend,cfg.depth,cfg.glint,cfg.angle);const v=++wallVersion;
+  adjust(cfg.shade,cfg.bend);const v=++wallVersion;
   if(!LIVE&&checkMode){resize();return}
   if(!LIVE&&demoArt){picture=demoArt;resize();return}
   if(!LIVE||!cfg.wall){useDefault();return}
@@ -2731,7 +2603,7 @@ const light=(()=>{
   img.src='./wall?v='+v
  }
  init();
- return {load,adjust,redraw,follow,demoImage,testLines,clearDemo,renderer:()=>gl?'WebGL':'Canvas 2D',hasWall:()=>picture!==defaultArt}
+ return {load,adjust,redraw,demoImage,testLines,clearDemo,renderer:()=>gl?'WebGL':'Canvas 2D',hasWall:()=>picture!==defaultArt}
 })();
 
 const LIVE=location.protocol==='http:'&&location.hostname==='127.0.0.1'&&location.pathname.startsWith('/glass/');
@@ -2770,7 +2642,7 @@ function demoModel(){
   ['Forza Horizon 5',28.42,d,c,'Forza Horizon 5']
  ];
  const games=examples.map(([name,size,orig,real,f],art)=>({
-  name,art,demoBytes:size*GB,home:orig+slash+f,path:real+slash+f,drive:real.slice(0,2),
+  name,art,size:size*GB,home:orig+slash+f,path:real+slash+f,drive:real.slice(0,2),
   link:orig!==real,kind:orig===real?'Папка':'Junction',key:String(art),
   dest:(orig===real?(real===c?d:c):orig)+slash+f,target:orig!==real?orig.slice(0,2):real===c?'D:':'C:'
  }));
@@ -2835,13 +2707,12 @@ function draw(animate=true){
  placePill();
  const rows=data.games.map((x,i)=>[x,i]).filter(([g])=>(filter==='*'||filter===g.drive)&&[g.name,g.home,g.path].join(' ').toLowerCase().includes(query));
  $('count').textContent=rows.length;
- $('library').classList.toggle('compactSizes',!rows.some(([g])=>g.size!=null));
  const columns='<div class="grid labels"><span>Игра</span><span>Размер</span><span>Где файлы</span><span>Действие</span></div>';
  $('library').innerHTML=columns+rows.map(([g,i])=>{
   const bad=g.error||g.blocked,toSSD=role(g.target)==='SSD';
   const where=g.error?'Проверить':role(g.drive)==='Диск'?g.drive:role(g.drive)+' · '+g.drive;
   const text=bad?'Проверить':'На '+label(g.target);
-  const cell=g.size!=null?fmt(g.size):'<span class="unknown" title="Размер появится при выборе переноса">—</span>';
+  const cell=g.size!=null?fmt(g.size):g.error?'—':'<button class="bare" data-size="'+i+'" title="Подсчитать размер">'+(g.measuring?'Подсчёт…':'Размер')+'</button>';
   return '<div class="grid row"><div class="game">'+art(g)+'<button class="gameText" data-info="'+i+'" title="'+esc(g.home)+'"><span class="name">'+esc(g.name)+'</span><span class="path">'+icon(g.link?'link':'folder',14)+'<span>'+esc(g.home)+'</span></span></button></div><span class="size" id="size'+i+'">'+cell+'</span><span class="where"><span class="tag '+(g.error?'fail':role(g.drive)==='HDD'?'hdd':'')+'">'+esc(where)+'</span></span><button class="glassbtn move '+(bad?'':toSSD?'up':'down')+'" data-move="'+i+'" aria-label="'+esc(text+' · '+g.name)+'" '+(active()||pending||data.pending?'disabled':'')+'><span>'+esc(text)+'</span>'+icon(bad?'right':toSSD?'up':'down')+'</button></div>'
  }).join('')+(rows.length?'':'<div class="empty"><strong>'+(data.games.length?'Ничего не найдено':'Здесь появятся твои игры')+'</strong>'+(data.games.length?'Измени запрос или фильтр.':'Добавь папку с играми или укажи диски в настройках.')+'</div>');
  dressButtons($('library'));updateRows(animate);
@@ -2852,25 +2723,21 @@ function hold(flag){
  for(const id of ['refresh','add','settings'])$(id).disabled=!!(active()||flag);
  document.querySelectorAll('[data-move]').forEach(x=>x.disabled=!!(active()||flag||data.pending))
 }
-// No background inventory. The planner requests an estimate only for an explicitly selected row.
-async function measureSelection(game){
- if(game.size!=null)return;
- if(!game.reading){
-  game.reason='';
-  game.reading=(async()=>{
-   try{
-    const r=LIVE?await call('size',{key:game.key}):await Promise.resolve({size:game.demoBytes,reserve:reserve(game)});
-    game.size=r.size;game.reserve=r.reserve;
-    if(data.games.includes(game))draw(false)
-   }catch(e){game.reason=e.message}
-   finally{game.reading=null}
-  })()
- }
- await game.reading
+async function sizeOf(g){
+ if(g.measuring||!LIVE||g.error||g.size!=null||active())return;
+ g.measuring=true;
+ const slot=()=>$('size'+data.games.indexOf(g));
+ if(slot())slot().textContent='Подсчёт…';
+ try{
+  const result=await call('size',{key:g.key});
+  g.size=result.size;g.reserve=result.reserve;estimate(g,data.games.indexOf(g));
+  if(slot())slot().textContent=fmt(g.size)
+ }catch(e){if(slot()){slot().textContent='—';slot().title=e.message}g.reason=e.message}
+ finally{g.measuring=false}
 }
 function apply(model){
  data=model;
- ++revision;
+ const v=++revision;
  diskCards();draw();light.load(model.cfg);
  notice((model.warnings||[]).join('\n'));
  if(model.pending){
@@ -2878,7 +2745,12 @@ function apply(model){
   $('notice').insertAdjacentHTML('beforeend',' '+action('Открыть журнал','id="review"'));
   dressButtons($('notice'));$('review').onclick=review
  }
-
+ if(LIVE&&!model.pending)setTimeout(async()=>{
+  for(const g of data.games){
+   if(v!==revision||active())return;
+   if(g.size==null&&!g.error)await sizeOf(g)
+  }
+ },600)
 }
 async function refresh(){
  if(pending||active())return;
@@ -2908,7 +2780,7 @@ function btn(name,fn,cl=''){
  e.onclick=async()=>{try{await fn()}catch(err){complain(err)}};$('buttons').appendChild(e);glassButton(e);return e
 }
 function info(g){
- modal('Расположение игры',card(g)+'<div class="box">'+pair('Тип',g.kind)+pair('Путь для ярлыков',g.home)+(g.aliases||[]).map(x=>pair('Ещё одна ссылка',x)).join('')+pair('Где лежат файлы',g.path)+pair('Размер',g.size==null?'При выборе переноса':fmt(g.size))+'</div><p>'+(g.link?'Значок цепочки показывает ссылку на папку игры.':'Игра находится по исходному пути.')+'</p>');
+ modal('Расположение игры',card(g)+'<div class="box">'+pair('Тип',g.kind)+pair('Путь для ярлыков',g.home)+(g.aliases||[]).map(x=>pair('Ещё одна ссылка',x)).join('')+pair('Где лежат файлы',g.path)+pair('Размер',fmt(g.size))+'</div><p>'+(g.link?'Значок цепочки показывает ссылку на папку игры.':'Игра находится по исходному пути.')+'</p>');
  setError(g.error||g.blocked||g.reason||'');if(!g.error)coverTools(g);
  btn('Закрыть',dismiss);
  if(!g.error&&!g.blocked&&!active()&&!data.pending)btn('На '+label(g.target),()=>prepare(g),'primary')
@@ -3000,10 +2872,10 @@ async function prepare(g,target=g.target){
  const opts=routes(g),route=opts.find(t=>t.id===target),disk=driveFor(target);
  if(!route||!disk)return info(g);
  const back=route.back;
- const id=modal((back?'Вернуть на ':'Перенести на ')+driveName(disk)+'?',card(g)+'<p>Считаем размер этой игры и проверяем место…</p>');
+ const id=modal((back?'Вернуть на ':'Перенести на ')+driveName(disk)+'?',card(g)+'<p>Проверяем файлы и свободное место…</p>');
  btn('Отмена',dismiss);
  try{
-  const p=LIVE?await call('prepare',{key:g.key,target}):{size:g.demoBytes,dest:route.dest,source:g.path,free:disk.free,reserve:reserve(g)};
+  const p=LIVE?await call('prepare',{key:g.key,target}):{size:g.size,dest:route.dest,source:g.path,free:disk.free,reserve:reserve(g)};
   if(id!==seq)return;
   g.size=p.size;g.reserve=p.reserve;disk.free=p.free;
   if(p.spaces)for(const d of data.drives)if(d.id in p.spaces)d.free=p.spaces[d.id];
@@ -3022,28 +2894,33 @@ async function prepare(g,target=g.target){
 async function planner(g,p,prior){
  const ssd=driveFor(g.target),disks=data.drives.filter(d=>d.id!==ssd.id);
  const gap=p.size+p.reserve-p.free;
- const id=modal('Освободить место на SSD','');
+ const id=modal('Освободить место на SSD','<p>Считаем размер игр на '+esc(ssd.id)+'…</p>');
  $('dlg').classList.add('planning');btn('Отмена',dismiss);
  const candidates=data.games.filter(a=>a.drive===ssd.id&&!a.error&&!a.blocked);
+ for(const a of candidates){
+  if(id!==seq)return;
+  if(a.size==null){
+   try{const r=await call('size',{key:a.key});a.size=r.size;a.reserve=r.reserve}
+   catch(e){a.reason=e.message}
+  }
+ }
+ if(id!==seq)return;
  const list=candidates.map(a=>({g:a,options:routes(a).filter(t=>disks.some(d=>d.id===t.id)).sort((x,y)=>Number(y.back)-Number(x.back))}));
- const available=disks.reduce((n,d)=>n+d.free,0);
- let best=null,limited=false;
- function suggestKnown(){({best,limited}=distribute(list.filter(a=>a.g.size>0),disks,gap))}
- suggestKnown();
+ const {best,limited}=distribute(list,disks,gap);
  const checked=new Map(prior||[]);
  const selected=list.map(a=>checked.get(a.g.key)||a.options.find(t=>a.g.size&&need(a.g,driveFor(t.id))===0)?.id||a.options[0]?.id);
  $('details').innerHTML='<div class="incoming">'+art(g)+'<div><strong>'+esc(g.name)+'</strong><small>'+fmt(p.size)+' · '+esc(g.drive)+' → '+esc(ssd.id)+'</small></div><div class="gap"><small>Нужно освободить</small><b>'+fmt(gap)+'</b></div></div>'+
-  '<div class="budgets" id="budgets"></div><div class="spread planHead"><b>Какие игры перенести с SSD?</b><button class="bare" id="suggest" title="Предложить вариант из игр с известным размером" hidden>Подобрать</button></div>'+
+  '<div class="budgets" id="budgets"></div><div class="spread planHead"><b>Какие игры перенести с SSD?</b><button class="bare" id="suggest" '+(!best?'hidden':'')+'>Подобрать</button></div>'+
   '<div class="choices">'+list.map(({g:a,options},i)=>{
-   return '<div class="candidate"><label><input type="checkbox" data-choice="'+i+'">'+art(a)+'<span><b title="'+esc(a.path)+'">'+esc(a.name)+'</b><small class="measure"></small></span></label>'+selector(options,selected[i],'Диск для '+a.name)+'</div>'
+   const fit=a.size&&options.some(t=>need(a,driveFor(t.id))===0);
+   return '<div class="candidate"><label><input type="checkbox" data-choice="'+i+'" '+(fit?'':'disabled')+'>'+art(a)+'<span><b title="'+esc(a.path)+'">'+esc(a.name)+'</b><small>'+fmt(a.size)+(fit?'':a.size?' · Не помещается целиком':' · Недоступна')+'</small></span></label>'+selector(options,selected[i],'Диск для '+a.name)+'</div>'
   }).join('')+'</div><div id="advice" aria-live="polite"></div><div class="small">Сейчас на SSD свободно '+fmt(p.free)+'. Запас для установки · '+fmt(p.reserve)+'. Каждая игра переносится целиком.</div>';
  let ready=[];
- let validating=false;
  const go=btn('Проверить план',async()=>{
   if(!ready.length||go.disabled)return;
   const steps=ready.concat([{g,target:ssd.id,dest:p.dest}]);
   go.disabled=true;hold(true);
-  validating=true;const frozen=Array.from(checked);
+  const frozen=Array.from(checked);
   const inputs=[...$('details').querySelectorAll('input:not(:disabled),select:not(:disabled),button:not(:disabled)')];
   inputs.forEach(b=>b.disabled=true);
   try{
@@ -3054,37 +2931,23 @@ async function planner(g,p,prior){
    $('dlg').classList.add('planning');
    btn('Назад',()=>planner(g,p,frozen));startButton(result,steps)
   }finally{
-   validating=false;hold(false);inputs.forEach(b=>b.disabled=false);go.disabled=false
+   hold(false);inputs.forEach(b=>b.disabled=false);go.disabled=false
   }
  },'primary');
- let settings;
- if(LIVE){
-  settings=btn('Настроить диски',options);$('buttons').insertBefore(settings.parentElement,go.parentElement)
+ if(!best&&LIVE){
+  const settings=btn('Настроить диски',options);$('buttons').insertBefore(settings.parentElement,go.parentElement)
  }
  const rows=[...$('details').querySelectorAll('.candidate')];
  function update(){
-  if(validating)return;
   setError('');
-  let freed=0,conflict=false,waiting=false;
-  const unknown=list.some(a=>a.g.size==null);
-  const impossible=available<gap||(!unknown&&!best&&!limited);
-  if(settings)settings.parentElement.hidden=!impossible;
-  $('suggest').hidden=!best;
+  let freed=0,conflict=false;
   const left=new Map(disks.map(d=>[d.id,d.free])),paths=new Set(),margins=new Map(),moves=[];
   rows.forEach((row,i)=>{
    const {g:a,options}=list[i],target=selected[i],t=options.find(o=>o.id===target);
-   const box=row.querySelector('input'),sel=row.querySelector('select');
-   const fit=a.size==null||a.size>0&&options.some(o=>need(a,driveFor(o.id))===0);
-   box.disabled=!fit||!options.length||available<gap;
-   if(box.disabled)checked.delete(a.key);
-   const on=checked.has(a.key);
-   row.classList.toggle('picked',on);box.checked=on;
-   sel.disabled=box.disabled||options.length<2;
-   const desc=row.querySelector('.measure');
-   desc.textContent=a.reading?'Считаем…':a.size==null?(a.reason?'Ошибка · отметить для повтора':'Размер при выборе'):fmt(a.size)+(fit?'':a.size?' · Не помещается целиком':' · Пустая папка');
-   desc.title=a.reason||'';
+   const on=checked.has(a.key);row.classList.toggle('picked',on);
+   row.querySelector('input').checked=on;
+   row.querySelector('select').disabled=row.querySelector('input').disabled||options.length<2;
    if(!on||!t)return;
-   if(a.size==null){waiting=true;return}
    if(paths.has(t.dest.toLowerCase()))conflict=true;
    paths.add(t.dest.toLowerCase());
    const prev=margins.get(target)||0,extra=Math.max(0,reserve(a)-prev);
@@ -3096,12 +2959,11 @@ async function planner(g,p,prior){
   const over=disks.filter(d=>left.get(d.id)<0);
   $('budgets').innerHTML=disks.map(d=>'<div class="'+(left.get(d.id)<0?'over':'')+'"><small>'+esc(driveName(d))+' · '+(left.get(d.id)<0?'не хватает':'доступно с запасом')+'</small><b>'+fmt(Math.abs(left.get(d.id)))+'</b></div>').join('');
   let message='';
-  if(impossible){
-   const sum=list.reduce((n,a)=>n+(a.g.size||0),0);
+  if(!best&&!limited){
+   const sum=list.reduce((n,a)=>n+(a.g.size||0),0),available=disks.reduce((n,d)=>n+d.free,0);
    const why=available<gap?'На дисках хранения суммарно свободно '+fmt(available)+'.':sum<gap?'На SSD недостаточно доступных для переноса игр.':'Игры не помещаются целиком на доступных дисках с учётом запаса.';
    message=why+' Освободи место вручную или добавь ещё один диск в настройках.'
   }
-  else if(waiting)message='Считаем размер выбранных игр…';
   else if(conflict)message='Две игры попадут в одну папку. Измени целевой диск.';
   else if(over.length){
    const d=over[0];
@@ -3112,37 +2974,18 @@ async function planner(g,p,prior){
    }
    message='На '+d.id+' не хватает '+fmt(-left.get(d.id))+'.'+(suggestion||' Измени выбор или распредели игры по другим дискам.')
   }else if(missing)message='Осталось освободить '+fmt(missing)+'.'+(limited&&!best?' Попробуй распределить игры вручную.':'');
-  if(unknown&&!waiting&&missing&&!over.length&&!impossible&&!conflict)message+=' Отметь игру, чтобы узнать её размер.';
-  ready=!waiting&&!impossible&&!conflict&&!over.length&&!missing?moves:[];
-  $('suggest').disabled=waiting;
+  ready=!conflict&&!over.length&&!missing?moves:[];
   go.disabled=!ready.length;
   $('advice').className=ready.length?'good':'warning';
   $('advice').textContent=ready.length?'Освободится '+fmt(freed)+' · После установки на SSD останется '+fmt(p.free+freed-p.size):message
  }
  rows.forEach((row,i)=>{
   const box=row.querySelector('input'),sel=row.querySelector('select'),a=list[i].g;
-  box.onchange=async()=>{
-   if(!box.checked){checked.delete(a.key);update();return}
-   checked.set(a.key,sel.value);
-   if(a.size==null){
-    const read=measureSelection(a);
-    update();
-    await read;
-    if(id!==seq)return;
-    if(a.size==null)checked.delete(a.key);
-    else if(checked.has(a.key)&&need(a,driveFor(selected[i]))){
-     const fit=list[i].options.find(t=>!need(a,driveFor(t.id)));
-     if(fit){selected[i]=sel.value=fit.id;checked.set(a.key,fit.id)}
-    }
-    suggestKnown()
-   }
-   update();
-   if(a.reason&&a.size==null)setError(a.name+' · '+a.reason)
-  };
+  box.onchange=()=>{if(box.checked)checked.set(a.key,sel.value);else checked.delete(a.key);update()};
   sel.onchange=()=>{selected[i]=sel.value;if(box.checked)checked.set(a.key,sel.value);update()}
  });
  $('suggest').onclick=()=>{
-  if(!best)return;checked.clear();
+  checked.clear();
   for(const [key,target] of best.list){
    const i=list.findIndex(a=>a.g.key===key);checked.set(key,target);selected[i]=target;rows[i].querySelector('select').value=target
   }
@@ -3178,23 +3021,9 @@ function art(g){
  if(!LIVE||g.error||!g.key)return built;
  return built.replace('class="cover"','class="cover" data-cover="'+esc(g.key)+'"')
 }
-// A large library should not queue a shell icon lookup for every game at startup.
-const coverViewport=window.IntersectionObserver?new IntersectionObserver(entries=>{
- for(const item of entries){
-  if(item.isIntersecting&&item.target.isConnected){
-   coverViewport.unobserve(item.target);readCover(item.target)
-  }
- }
-},{rootMargin:'64px 0px'}):null;
 function hydrate(){
  if(!LIVE||active())return;
- if(coverViewport)coverViewport.disconnect();
- for(const el of document.querySelectorAll('[data-cover]')){
-  if(coverViewport)coverViewport.observe(el);else readCover(el)
- }
-}
-function readCover(el){
- if(active())return;
+ document.querySelectorAll('[data-cover]').forEach(el=>{
   const g=data.games.find(g=>g.key===el.dataset.cover);
   if(!g||covers.has(g.home))return;
   const request={};covers.set(g.home,request);
@@ -3207,7 +3036,7 @@ function readCover(el){
    })
   };
   image.src='./art/'+encodeURIComponent(g.key)+'?v='+revision
-
+ })
 }
 function coverTools(g){
  const el=document.createElement('div');el.className='coverTools';
@@ -3262,7 +3091,7 @@ function controls(){
   if(!skip&&Math.abs(delta)<4)return;
   skip=true;bar.setPointerCapture(e.pointerId);bar.classList.add('dragging');
   bar.style.setProperty('--pillX',Math.max(4,Math.min(bar.clientWidth-drag.w-4,drag.x+delta))+'px');
-  bar.style.setProperty('--pillW',drag.w+'px');light.redraw()
+  bar.style.setProperty('--pillW',drag.w+'px')
  };
  bar.onpointerup=e=>{
   if(!drag)return;
@@ -3381,17 +3210,13 @@ function watch(){
 function options(){
  if(!cfg())return;
  const c=JSON.parse(JSON.stringify(cfg()));
- for(const k of ['bend','depth','glint'])if(!Number.isFinite(c[k]))c[k]=100;
- if(!Number.isFinite(c.angle))c.angle=48;
- const slider=(id,label,min,max)=>'<div class="tuning"><input type="range" id="'+id+'" min="'+min+'" max="'+max+'" aria-label="'+label+'" value="'+c[id]+'"><output id="out-'+id+'" for="'+id+'">'+c[id]+(id==='angle'?'°':'%')+'</output></div>';
+ if(!Number.isFinite(c.bend))c.bend=100;
+ const slider=(id,label,min,max)=>'<div class="tuning"><input type="range" id="'+id+'" min="'+min+'" max="'+max+'" aria-label="'+label+'" value="'+c[id]+'"><output id="out-'+id+'" for="'+id+'">'+c[id]+'%</output></div>';
  const build=()=>{
   const edit=k=>action('Выбрать','data-pick="'+k+'" '+(LIVE?'':'disabled'));
   const check=(id,title,val,off=false)=>'<label class="check"><input type="checkbox" id="'+id+'" '+(val?'checked ':'')+(off?'disabled':'')+'><span>'+esc(title)+'</span></label>';
   modal('Настройки','<div class="box">'+(LIVE?check('wall','Использовать обои Windows',c.wall):'')
      +pair('Liquid Glass · '+light.renderer(),'Преломление',slider('bend','Преломление',0,160))
-     +pair('Профиль линзы','Толщина стекла',slider('depth','Толщина стекла',20,180))
-     +pair('0° · прямо','Наклон луча',slider('angle','Наклон луча',0,55))
-     +pair('Освещение','Блики',slider('glint','Блики',0,160))
      +pair('Оформление','Затемнение',slider('shade','Затемнение',15,80))+'</div>'+
     '<p>Укажи папки игр на SSD и HDD. Для второго HDD добавь папку с другой буквой диска. Папки одного тома используют общее свободное место.</p>'+
     '<div class="box">'+pair('SSD · активные игры',c.ssd,edit('ssd'))+pair('HDD · хранение',c.hdd,edit('hdd'))+
@@ -3400,11 +3225,11 @@ function options(){
     '<div class="box">'+pair('Robocopy','Потоки копирования','<select id="threads" aria-label="Потоки копирования">'+[1,2,4,8,16].map(x=>'<option '+(x===c.threads?'selected':'')+'>'+x+'</option>').join('')+'</select>')+
     check('full','Сверять содержимое файлов по SHA-256',c.full)+'<p class="small">Полная проверка перечитывает обе копии. Быстрая сверяет структуру, размеры и время изменения и может пропустить повреждение данных.</p></div>'+
     (!LIVE?'<p>Это демо. Настройки сохраняются до сброса.</p>':'<p class="small">Если обои недоступны, используется встроенный фон. Очистка списка библиотек не удаляет файлы.</p>'));
-  closing=()=>light.adjust(cfg().shade,cfg().bend,cfg().depth,cfg().glint,cfg().angle);
-  for(const id of ['shade','bend','depth','glint','angle'])$(id).oninput=e=>{
+  closing=()=>light.adjust(cfg().shade,cfg().bend);
+  for(const id of ['shade','bend'])$(id).oninput=e=>{
    c[id]=Number(e.target.value);
-   $('out-'+id).textContent=c[id]+(id==='angle'?'°':'%');
-   light.adjust(c.shade,c.bend,c.depth,c.glint,c.angle)
+   $('out-'+id).textContent=c[id]+'%';
+   light.adjust(c.shade,c.bend)
   };
   if(LIVE)$('wall').onchange=e=>c.wall=e.target.checked;
   $('full').onchange=e=>c.full=e.target.checked;
@@ -3470,6 +3295,7 @@ controls();
 $('library').onclick=e=>{
  const b=e.target.closest('button');if(!b)return;
  if(b.dataset.info!=null)info(data.games[b.dataset.info]);
+ if(b.dataset.size!=null)sizeOf(data.games[b.dataset.size]);
  if(b.dataset.move!=null)prepare(data.games[b.dataset.move])
 };
 $('add').onclick=async()=>{

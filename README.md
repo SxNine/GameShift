@@ -109,13 +109,9 @@ GameShift автоматически определит игры и их рас�
 
 ### Окно настроек
 
-\<p align="center">
-&#x20; \<img src="screenshots/settings1.webp" alt="Настройки GameShift: визуальные эффекты и игровые библиотеки" width="80%">
-\</p>
-
-\<p align="center">
-&#x20; \<img src="screenshots/settings2.webp" alt="Настройки GameShift: дополнительные библиотеки и параметры копирования" width="80%">
-\</p>
+| Игровые библиотеки и визуальные эффекты | Дополнительные библиотеки и копирование |
+|:---:|:---:|
+| ![Настройки GameShift](screenshots/settings1.png) | ![Параметры копирования](screenshots/settings2.png) |
 
 ## 💾 Как перенести игру и освободить место на SSD
 

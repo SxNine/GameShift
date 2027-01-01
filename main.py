@@ -25,7 +25,7 @@ WIN = os.name == 'nt'
 MIB = 1024**2
 STATE = Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'GameShiftGlass'
 DEFAULTS = {'ssd': r'C:\Games', 'hdd': r'D:\Games', 'extra': [r'D:\NY_games'],
-            'threads': 2, 'full': True, 'wall': True, 'shade': 42}
+            'threads': 2, 'full': True, 'wall': True, 'shade': 42, 'bend': 100}
 JUNCTION = 0xA0000003
 SYMLINK = 0xA000000C
 PREFIX = '.gameshift-'
@@ -678,6 +678,137 @@ def wallpaper():
     return None
 
 
+
+def wall_mode():
+    if not WIN:
+        return 'fill'
+    import winreg
+    with contextlib.suppress(OSError):
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,r'Control Panel\Desktop') as reg:
+            if str(winreg.QueryValueEx(reg,'TileWallpaper')[0])=='1':
+                return 'tile'
+            value=str(winreg.QueryValueEx(reg,'WallpaperStyle')[0])
+            return {'0':'center','2':'stretch','6':'fit','10':'fill','22':'span'}.get(value,'fill')
+    return 'fill'
+
+
+def capture_handles(app):
+    """Сохраняем HWND, чтобы при каждом кадре обращаться напрямую к Win32."""
+    if not WIN or not app.ui:
+        return
+    try:
+        form=app.ui.native
+        handle=form.Handle.ToInt64()
+        client=handle
+        with contextlib.suppress(Exception):
+            candidate=form.webview.Handle.ToInt64()
+            if candidate:
+                client=candidate
+        if handle:
+            first=app.handles[0]!=int(handle)
+            app.handles=(int(handle),int(client))
+            if first:
+                # На Windows 11 просим DWM скруглить внешние углы окна без заголовка.
+                with contextlib.suppress(AttributeError,OSError):
+                    ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                        ctypes.c_void_p(handle),33,ctypes.byref(ctypes.c_int(2)),4)
+    except Exception:
+        pass  # Ранние версии pywebview не предоставляют window.native.
+
+
+def monitor_layout(user):
+    from ctypes import wintypes as wt
+    rects=[]
+    callback=ctypes.WINFUNCTYPE(wt.BOOL,wt.HANDLE,wt.HDC,ctypes.POINTER(wt.RECT),ctypes.c_ssize_t)
+    @callback
+    def add(_monitor,_dc,bounds,_data):
+        r=bounds.contents
+        if r.right>r.left and r.bottom>r.top:
+            rects.append([r.left,r.top,r.right-r.left,r.bottom-r.top])
+        return True
+    user.EnumDisplayMonitors.argtypes=[wt.HDC,ctypes.c_void_p,callback,ctypes.c_ssize_t]
+    user.EnumDisplayMonitors(None,None,add,0)
+    if not rects:
+        rects=[[0,0,user.GetSystemMetrics(0),user.GetSystemMetrics(1)]]
+    color=user.GetSysColor(1)
+    return dict(monitors=sorted(rects),mode=wall_mode(),
+                color='#%02x%02x%02x'%(color&255,(color>>8)&255,(color>>16)&255))
+
+
+def window_samples(app):
+    """Единая система физических пикселей для мониторов и области WebView2."""
+    if not WIN:
+        return
+    from ctypes import wintypes as wt
+    user=ctypes.WinDLL('user32',use_last_error=True)
+    user.GetClientRect.argtypes=[wt.HWND,ctypes.POINTER(wt.RECT)]
+    user.ClientToScreen.argtypes=[wt.HWND,ctypes.POINTER(wt.POINT)]
+    for name in ('IsWindow','IsZoomed','IsIconic'):
+        getattr(user,name).argtypes=[wt.HWND]
+    old=None
+    with contextlib.suppress(AttributeError):
+        aware=user.SetThreadDpiAwarenessContext
+        aware.argtypes=[ctypes.c_void_p]
+        aware.restype=ctypes.c_void_p
+        old=aware(-4)  # PER_MONITOR_AWARE_V2 только в этом потоке
+    try:
+        prev=None
+        last_move=last_send=next_layout=0.
+        layout=None
+        while app.ui and not app.closed:
+            top,client=app.handles
+            if not top or not user.IsWindow(top):
+                capture_handles(app)
+                top,client=app.handles
+                if not top or not user.IsWindow(top):
+                    yield None
+                    time.sleep(.25 if not prev else .8)
+                    continue
+            if not user.IsWindow(client):
+                client=top
+            now=time.monotonic()
+            if now>=next_layout:
+                layout=monitor_layout(user)
+                next_layout=now+3
+            origin=wt.POINT(0,0)
+            rc=wt.RECT()
+            if (not user.IsIconic(top) and user.GetClientRect(client,ctypes.byref(rc))
+                    and user.ClientToScreen(client,ctypes.byref(origin)) and rc.right>0 and rc.bottom>0):
+                item=dict(x=origin.x,y=origin.y,w=rc.right,h=rc.bottom,
+                          maximized=bool(user.IsZoomed(top)),**layout)
+                if item!=prev:
+                    last_move=last_send=now
+                    prev=item
+                    yield item
+            if now-last_send>10:
+                last_send=now
+                yield None
+            time.sleep(.012 if now-last_move<.25 else .035 if not user.IsIconic(top) else .25)
+    finally:
+        if old:
+            aware(old)
+
+
+def native_control(app, action):
+    win=app.ui
+    require(win is not None, 'Отдельное окно отсутствует.')
+    if action=='minimize':
+        win.minimize()
+    elif action=='toggle':
+        with app.frame_lock:
+            zoomed=app.maximized
+            if WIN and app.handles[0]:
+                zoomed=bool(ctypes.windll.user32.IsZoomed(ctypes.c_void_p(app.handles[0])))
+            if zoomed:
+                win.restore()
+            else:
+                win.maximize()
+            app.maximized=not zoomed
+    else:
+        raise Problem('Неизвестная команда окна.')
+    return {'maximized':app.maximized}
+
+
 def active(app):
     return app.job and not app.job.snapshot()['done']
 
@@ -701,6 +832,9 @@ class App:
         self.plans={}
         self.choices={}
         self.ui=None
+        self.handles=(0,0)
+        self.frame_lock=threading.Lock()
+        self.maximized=False
         self.picker=queue.Queue()
         self.closed=False
         self.busy=threading.Semaphore(2)
@@ -754,6 +888,8 @@ class App:
                     status=self.job.snapshot() if self.job else None)
 
     def request(self,route,body):
+        if route=='window':
+            return native_control(self,body.get('action'))
         if route=='status':
             return self.job.snapshot() if self.job else {}
         if route=='cancel':
@@ -802,6 +938,7 @@ class App:
             if route=='save':
                 cfg={k:body[k] for k in DEFAULTS}
                 require(cfg['threads'] in (1,2,4,8,16) and type(cfg['threads']) is int
+                        and type(cfg['bend']) is int and 0<=cfg['bend']<=160
                         and type(cfg['shade']) is int and 15<=cfg['shade']<=80
                         and type(cfg['full']) is bool and type(cfg['wall']) is bool,'Ошибка параметров.')
                 require(isinstance(cfg['extra'],list) and len(cfg['extra'])<=25,'Слишком много папок.')
@@ -849,6 +986,8 @@ class App:
 
 
 class Handler(BaseHTTPRequestHandler):
+    disable_nagle_algorithm=True  # Короткие обновления положения окна отправляем сразу.
+
     def log_message(self,*args):
         pass
 
@@ -876,7 +1015,29 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         route=self.route()
         if route=='':
-            return self.send_data('text/html; charset=utf-8',HTML.encode('utf-8'))
+            page=HTML
+            if self.server.app.ui:
+                page=page.replace('data-shell="web"','data-shell="native"',1)
+            return self.send_data('text/html; charset=utf-8',page.encode('utf-8'))
+        if route=='geometry' and self.server.app.ui:
+            self.send_response(200)
+            self.send_header('Content-Type','text/event-stream; charset=utf-8')
+            self.send_header('Cache-Control','no-store')
+            self.send_header('Connection','close')
+            self.send_header('Cross-Origin-Resource-Policy','same-origin')
+            self.end_headers()
+            self.close_connection=True
+            try:
+                self.wfile.write(b'retry: 1400\n\n')
+                self.wfile.flush()
+                with contextlib.closing(window_samples(self.server.app)) as frames:
+                    for sample in frames:
+                        packet=': ping' if sample is None else 'data: '+json.dumps(sample,separators=(',',':'))
+                        self.wfile.write((packet+'\n\n').encode('ascii'))
+                        self.wfile.flush()
+            except (OSError,ValueError):
+                pass
+            return
         if route=='wall' and self.server.app.cfg.get('wall'):
             photo=wallpaper()
             if photo:
@@ -931,6 +1092,7 @@ def run_ui(app, browser):
                 try:
                     import webview
                     w=webview.create_window('GameShift',url,width=1190,height=860,min_size=(790,580),
+                                            frameless=True,easy_drag=False,resizable=True,
                                             background_color='#13213b')
                     app.ui=w
                     def closing(*_):
@@ -939,11 +1101,15 @@ def run_ui(app, browser):
                                 return False
                             app.closed=True
                             return True
+                    def ready(*_):
+                        capture_handles(app)
+                    w.events.shown+=ready
                     w.events.closing+=closing
                     webview.start(gui='edgechromium',private_mode=True)
                     return
                 except (Exception,SystemExit) as exc:
                     app.ui=None
+                    app.handles=(0,0)
                     if not isinstance(exc,ImportError):
                         print('WebView2:',describe(exc))
             print('Дождись окончания переноса, прежде чем закрыть консоль. Выход — Ctrl+C.')
@@ -1028,7 +1194,7 @@ def main():
 
 
 HTML = r'''<!doctype html>
-<html lang="ru"><head><meta charset="utf-8">
+<html lang="ru" data-shell="web"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='10' fill='%235580ee'/%3E%3Cpath d='M6 11h20l-5-5M26 21H6l5 5' stroke='white' stroke-linejoin='round' stroke-width='3' fill='none'/%3E%3C/svg%3E">
@@ -1037,8 +1203,6 @@ HTML = r'''<!doctype html>
 *{box-sizing:border-box}
 [hidden]{display:none!important}
 :root{--ink:#f7fbff;--muted:#c5d6e9;--line:rgba(227,242,255,.16);--blue:#8ad6ff;--mint:#69f3ce;--warn:#ffd293;--shade:.42;--mx:18%;--my:0%}
-*{scrollbar-color:#b7d5ff63 #111c3208;scrollbar-width:thin}
-::-webkit-scrollbar{width:7px}::-webkit-scrollbar-thumb{background:#b7d5ff75;border-radius:20px}
 body{margin:0;color:var(--ink);font:15px/1.45 "Segoe UI Variable","Segoe UI",Arial,sans-serif;background:#101b37;min-height:100vh;letter-spacing:.02px;font-variant-numeric:tabular-nums;-webkit-font-smoothing:antialiased}
 #bg,#optics,#dark{position:fixed;inset:0;pointer-events:none;width:100%;height:100%}
 #bg{z-index:-4;background:linear-gradient(130deg,#163d6b,#4f5c99 50%,#0b2444)}
@@ -1056,22 +1220,7 @@ header,.flex,.spread,.group,.brand,.glassbtn,.modes,.search,.trackinfo,.game,.pa
 .brand{font-size:24px;letter-spacing:-.9px;font-weight:750}.brand b{color:#acdeff;font-weight:inherit}
 .logo{margin-right:11px;width:39px;height:39px;display:grid;place-items:center;border-radius:13px;background:linear-gradient(145deg,#8fe5ff,#458aff 48%,#6e54d7);box-shadow:inset 0 1px 3px #ffffffbb,inset 0 -3px 4px #90dfff66,0 5px 16px #01102b55}
 .demo{background:#ffdf9a1f;color:#ffe4ad;border:1px solid #ffdf9a50;font-size:12px;padding:4px 10px;border-radius:20px;margin-left:12px;letter-spacing:0;font-weight:600}
-.panel,.search,.modes{position:relative;background:linear-gradient(120deg,#ffffff16,transparent 58%,#b5dfff09),#07112469;backdrop-filter:saturate(130%) blur(19px);-webkit-backdrop-filter:saturate(130%) blur(19px);border:1px solid #e8f4ff4a;border-top-color:#ffffff80;border-bottom-color:#b6dbff55;box-shadow:inset 0 1px 1px #fff3,inset 0 -2px 3px #c7e7ff15,0 12px 32px #000b241c,0 2px 5px #03071e29;border-radius:26px}
-.panel:before{content:"";position:absolute;inset:0;border-radius:inherit;pointer-events:none;background:radial-gradient(420px circle at var(--mx) var(--my),#effcff17,transparent 65%)}
-.panel:after,.glassbtn:after{content:"";pointer-events:none;position:absolute;inset:-1px;border-radius:inherit;padding:1px;background:conic-gradient(from var(--shine,-55deg),#ffffffbd,transparent 11% 37%,#ffffff95 48%,transparent 60% 83%,#ffffffe0);-webkit-mask:linear-gradient(#fff 0 0) content-box,linear-gradient(#fff 0 0);-webkit-mask-composite:xor;mask-composite:exclude;transition:--shine .42s}
-@supports not ((mask-composite:exclude) or (-webkit-mask-composite:xor)){.panel:after,.glassbtn:after{display:none}}
-.optical .lens{backdrop-filter:none;-webkit-backdrop-filter:none}
-.glassbtn{overflow:hidden;padding:0 17px;height:41px;border-radius:40px;color:#f8fcff;border:1px solid #f2faff5c;border-top-color:#ffffff9a;box-shadow:inset 0 -2px 3px #f7fdff55,inset 0 2px 3px #fcffff16,inset 0 0 1px 2px #e0f5ff1a,0 5px 10px -4px #00082685;background:linear-gradient(155deg,#ffffff2b,#ffffff0a 50%,#d1eaff20),#13214340;backdrop-filter:blur(7px) saturate(130%);text-shadow:0 1px 3px #0f17297a}
-.glassbtn:before{content:"";position:absolute;inset:0;background:linear-gradient(115deg,transparent 20%,#fff5 43%,#fff0 55%);transform:translateX(-96%);transition:transform .65s cubic-bezier(.16,.76,.17,1);pointer-events:none}
-.glassbtn:hover:before{transform:translateX(96%)}.glassbtn:hover:after{--shine:-122deg}.glassbtn:hover:not(:disabled){transform:scale(.982);box-shadow:inset 0 -2px 4px #fff6,inset 0 2px 4px #fff3,0 3px 7px #0002}
-.glassbtn:active:not(:disabled){transform:perspective(220px) rotateX(14deg) scale(.96)}
 .square{width:41px;padding:0;flex:none}.bare{color:#d9ecff;padding:7px;border-radius:12px}.bare:hover{background:#fff1}
-.disks{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(345px,100%),1fr));gap:18px;margin:27px 0 29px}
-.disk{--c:var(--blue);padding:21px 25px 20px;background:linear-gradient(115deg,#558fe64a,#5089ce13 65%,#a2dbff23),#0616323b}
-.disk.hdd{--c:var(--mint);background:linear-gradient(120deg,#24beae43,#10636713 65%,#a4edd51c),#04283247}
-.diskpic{display:grid;place-items:center;width:47px;height:47px;border-radius:16px;background:linear-gradient(155deg,#ffffff20,#ffffff05);border:1px solid #fff3;box-shadow:inset 0 1px 3px #ffffff24;color:var(--c);margin-right:13px}
-.driveName{font-size:18px;font-weight:650;letter-spacing:-.3px}.pathLabel{font-size:13px;margin-top:3px;color:#e0eaf8;max-width:15vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.free{font-size:26px;line-height:1.18;font-weight:680;letter-spacing:-.65px;text-align:right}.free small{display:block;font-weight:400;letter-spacing:0;margin-top:4px;color:#e3edf7}
 .track{height:9px;overflow:hidden;background:#05132870;box-shadow:inset 0 1px 2px #0004,0 1px 0 #ffffff32;border-radius:20px;margin:20px 0 11px}
 .used{height:100%;background:linear-gradient(180deg,#ffffff45,transparent 75%),var(--c,var(--blue));border-radius:20px;box-shadow:0 0 12px #aee4ff38;transition:width .34s;min-width:0}
 .trackinfo{font-size:13px;color:#e0eaf8}
@@ -1091,13 +1240,11 @@ header,.flex,.spread,.group,.brand,.glassbtn,.modes,.search,.trackinfo,.game,.pa
 .gameText:hover .name{color:#abdeff}.path{min-width:0;color:var(--muted);font-size:12px;line-height:1.5;margin-top:5px;font-weight:400}.path svg{color:#b6dbff;margin-right:6px}.path span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .size{font-size:14px;color:#eef6ff}.tag{display:inline-flex;background:#76b9ff21;color:#b1e6ff;padding:5px 10px;border-radius:10px;font-size:12px;font-weight:650}
 .tag:before{content:'';width:6px;height:6px;background:currentColor;border-radius:50%;margin-right:7px}.tag.hdd{background:#57ecbf1b;color:#93f8d8}.tag.fail{background:#ffad7d13;color:#ffcb98}
-.move{height:39px;justify-self:end;min-width:125px}.move.up,.primary{background:linear-gradient(135deg,#4484f399,#5ecbfc40),#436ab843;border-color:#a1dbff99;color:white}
-.move.down{background:linear-gradient(155deg,#c1ffef30,#50e6cf0a 55%,#ceffee20),#18445345;color:#dcfff8;border-color:#bbf6ef69}
-.danger{background:#93442488}.warning,#notice{color:var(--warn)}.good{color:var(--mint)}.muted{color:var(--muted)}
+.warning,#notice{color:var(--warn)}.good{color:var(--mint)}.muted{color:var(--muted)}
 footer{color:#d1dff2;font-size:13px;padding:18px 4px;flex-wrap:wrap}footer button{font-size:13px}.note{font-size:13px;line-height:1.45;color:#d4e5f7}.withIcon{min-width:0}
 #notice{background:#38271bd9;border:1px solid #ffdc9140;margin:13px 0;border-radius:15px;font-size:14px;padding:13px 16px;white-space:pre-line;overflow-wrap:anywhere}
 .empty{text-align:center;padding:55px 20px;color:#d9e3f7}.empty strong{display:block;font-size:18px;margin-bottom:8px}
-dialog{margin:auto;position:fixed;inset:0;background:linear-gradient(155deg,#ffffff14,#35588717),rgba(13,25,48,.94);border:1px solid #cedfff66;border-radius:26px;box-shadow:inset 0 1px 2px #fff5,0 28px 98px #0308238c;width:min(510px,94%);max-height:91vh;color:white;padding:23px 25px;backdrop-filter:blur(27px) saturate(125%);overflow:auto}
+dialog{margin:auto;position:fixed;top:0;left:0;right:0;bottom:0;inset:0;background:linear-gradient(155deg,#ffffff14,#35588717),rgba(13,25,48,.94);border:1px solid #cedfff66;border-radius:26px;box-shadow:inset 0 1px 2px #fff5,0 28px 98px #0308238c;width:min(510px,94%);max-height:91vh;color:white;padding:23px 25px;backdrop-filter:blur(27px) saturate(125%);overflow:auto}
 dialog::backdrop{background:rgba(2,7,23,.44);backdrop-filter:blur(6px)}
 dialog p{margin:14px 0;color:#d9e5f3;line-height:1.52;font-size:14px;overflow-wrap:anywhere;white-space:pre-line}
 dialog .game{margin:18px 0}dialog strong{min-width:0;overflow-wrap:anywhere;font-size:16px}dialog .spread{margin-bottom:12px}
@@ -1117,14 +1264,203 @@ input{accent-color:#7accff}#progress{margin:16px 0 22px;padding:17px 22px;border
 .glassbtn{height:37px;font-size:13px;padding:0 13px}.square,#refresh{width:37px;padding:0;flex:none}.disks{grid-template-columns:1fr;margin:18px 0 22px;gap:11px}.disk{padding:15px 16px}.track{margin:12px 0 6px}.trackinfo,.pathLabel{font-size:12px}.pathLabel{max-width:38vw}.bar{display:block;margin-bottom:13px}.bar .group{margin-top:12px}.modes button{padding:0 12px}.search{min-width:80px;flex:1}
 h1{font-size:22px}.grid{grid-template-columns:1fr auto auto;gap:12px}.labels{display:none}.row .game{grid-column:1/-1}.labels+.row{border:0}.row .size{grid-column:2;grid-row:2}.row .where{grid-column:1;grid-row:2}.cover{width:76px;height:47px}.name{font-size:15px}.move{min-width:101px}.path{font-size:12px}.gameText{flex:1}footer{gap:9px}.note{font-size:12px}dialog{padding:18px}.btns{gap:6px}.tag{padding:4px 8px}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+
+.frame-tools{display:none}
+#grab{display:flex;align-items:center;flex:1;align-self:stretch}
+html[data-shell=native]{overflow-x:hidden;overflow-x:clip}
+[data-shell=native] main{padding-top:0}
+[data-shell=native] header{position:sticky;top:0;z-index:9;isolation:isolate;min-height:84px;user-select:none;-webkit-user-select:none}
+[data-shell=native] .disks{margin-top:8px}
+[data-shell=native] #grab{margin-left:calc(50% - 50vw);padding-left:calc(50vw - 50%);cursor:default;color:white}
+[data-shell=native] #grab *{pointer-events:none}
+[data-shell=native] header:before{content:"";position:absolute;z-index:-1;top:0;bottom:0;left:calc(50% - 50vw);right:calc(50% - 50vw);pointer-events:none;background:linear-gradient(180deg,#07132230,transparent);transition:background .16s,box-shadow .16s}
+[data-shell=native] header.pinned:before{background:#0b152ada;box-shadow:0 1px 0 #ffffff24,0 8px 24px #04091924;-webkit-backdrop-filter:blur(19px);backdrop-filter:blur(19px)}
+[data-shell=native] .frame-tools{display:flex;align-items:center;flex:none;margin-left:17px;padding-left:14px;position:relative}
+.frame-tools:before{content:"";position:absolute;left:0;top:8px;bottom:8px;width:1px;background:#ffffff4a}
+.frame-tools button{border-radius:50%;width:36px;height:36px;margin:0 1px;color:#eff8ff;text-shadow:0 1px 3px #010619aa}
+.frame-tools svg{width:17px;height:17px;fill:none;stroke:currentColor;stroke-width:1.55;stroke-linecap:round;stroke-linejoin:round;filter:drop-shadow(0 1px 2px #01102970)}
+.frame-tools button:hover{background:#edfaff24;box-shadow:inset 0 1px 1px #ffffff42,inset 0 -1px 2px #ffffff26}
+.frame-tools #winClose:hover{background:#d23950;color:white}
+.frame-tools #winClose:active{background:#ab253f}
+.frame-tools #restoreMark,.zoomed #maxMark{display:none}.zoomed #restoreMark{display:block}
+@media(max-width:700px){[data-shell=native] header{min-height:69px}[data-shell=native] .frame-tools{padding-left:5px;margin-left:6px}.frame-tools button{height:31px;width:31px;margin:0}}
+@media(max-width:380px){[data-shell=native] .brand>span{display:none}}
+/* A nested native scrollport leaves the wallpaper visible below the scroll track. */
+html,body{height:100%;overflow:hidden}
+#bg{z-index:-4}#dark{z-index:-3}#optics,#lite{z-index:-2}
+#lite{position:fixed;top:0;left:0;width:100%;height:100%;pointer-events:none}
+#scroll{position:fixed;top:0;left:0;width:100%;height:100%;inset:0;overflow:auto;overflow-x:hidden;outline:none;overscroll-behavior:contain}
+#scroll,dialog{scrollbar-color:#d6ecff78 transparent;scrollbar-width:thin}
+#scroll::-webkit-scrollbar,dialog::-webkit-scrollbar{background:transparent;width:8px}
+::-webkit-scrollbar-track,::-webkit-scrollbar-track-piece,::-webkit-scrollbar-corner,::-webkit-scrollbar-button{background:transparent;box-shadow:none;border:0}
+::-webkit-scrollbar-thumb{background:#deefff78;border-radius:20px;border:2px solid transparent;background-clip:padding-box}
+::-webkit-scrollbar-thumb:hover{background:#e5f4ffce;background-clip:padding-box}
+::-webkit-scrollbar-track{margin-block:14px}
+body:after{content:"";pointer-events:none;position:fixed;z-index:11;top:0;right:0;bottom:0;left:0;border-radius:var(--rimRadius,12px);box-shadow:inset 0 1px 1px #ffffff61,inset 0 -1px 2px #c5e1ff52,inset 1px 0 2px #a5ceff26,inset -1px 0 2px #d4f4ff38}
+.zoomed body:after{border-radius:0}
+[data-shell=native] header:not(.pinned):before{background:none}
+[data-shell=native] header.pinned:before{top:0;background:linear-gradient(#0b152a77,#10192fbb);left:-10px;right:-10px;border-radius:0 0 24px 24px;backdrop-filter:saturate(130%) blur(17px)}
+.brand,h1,.free,.pathLabel,.driveName,.trackinfo,.row,.labels,footer,.frame-tools button{text-shadow:0 1px 4px #01081794,0 1px 12px #02061a55}
+.modes{position:relative;isolation:isolate}
+.modes .selected{background:none;box-shadow:none}
+.modes:before{content:"";position:absolute;top:4px;left:0;height:32px;width:var(--pillW,0px);transform:translateX(var(--pillX,4px)) scaleX(var(--stretch,1));border-radius:24px;box-shadow:inset 0 1px 1px #ffffffb3,inset 0 0 0 1px #eef9ff6b,inset 0 -2px 4px #dcf4ff45,0 2px 8px #00102c4a;background:linear-gradient(154deg,#e6f4ff4a,#daeeff18 63%,#b1daff46);transition:transform .48s cubic-bezier(.22,1.3,.27,1),width .36s;z-index:-1}
+dialog{background:linear-gradient(130deg,#ffffff14,#35588709),#09132acc;border-color:#e3f4ff80;box-shadow:inset 0 1px 2px #fff8,inset 0 -2px 4px #a5d6ff5e,0 30px 90px #030a2280;backdrop-filter:saturate(135%) blur(17px)}
+dialog::backdrop{background:#02091c39;backdrop-filter:none}
+.pair output{margin-left:7px;min-width:43px;display:inline-block;font-variant-numeric:tabular-nums;color:#c5e8ff}
+@media (prefers-reduced-motion:reduce){.glassbtn:hover:not(:disabled),.glassbtn:active:not(:disabled){transform:none}.modes:before{transition:none}}
+@media (forced-colors:active){.modes .selected{outline:2px solid Highlight}#scroll,dialog{scrollbar-color:auto}}
+.tuning{display:flex;align-items:center;justify-content:flex-end;gap:4px}
+.tuning input[type=range]{margin:0;cursor:pointer}
+.tuning output{text-align:right}
+@media(max-width:700px){#demoWall{padding:0;width:37px}.tuning input[type=range]{width:clamp(72px,23vw,128px)}}
+@media(max-width:430px){.demo{display:none}.tuning output{margin-left:0;min-width:36px;font-size:12px}.pair:has(.tuning){flex-wrap:wrap;row-gap:7px}}
+/* Translucent volume widgets. The wallpaper supplies the colour of the body. */
+.panel,.modes,.search{border:1px solid #fcffff3b;border-top-color:#ffffff69;box-shadow:0 6px 22px -6px #000b292c,inset 0 1px 1px #ffffff12,inset 0 -1px 1px #ffffff16;background:#14203942;backdrop-filter:none;-webkit-backdrop-filter:none}
+.panel{border-radius:29px;position:relative}
+.panel:before{content:"";position:absolute;inset:0;border-radius:inherit;pointer-events:none;background:radial-gradient(300px circle at var(--mx,20%) var(--my,12%),#effaff18,transparent 90%)}
+.disks{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(305px,100%),1fr));gap:16px;margin:27px 0 29px}
+.disk{--c:#9edbff;display:flex;justify-content:space-between;align-items:stretch;min-width:0;padding:19px 23px 20px;gap:12px;background:linear-gradient(130deg,#f3f8ff0e,transparent 72%),#1015281a;text-shadow:0 1px 5px #040d237a}
+.disk.hdd{--c:#8bf2da}.disk.extra{--c:#d2c2ff}
+.volume,.volumeRight{min-width:0;display:flex;flex-direction:column;align-items:flex-start}
+.volumeRight{align-items:flex-end;justify-content:space-between;flex:0 1 43%;min-width:80px}
+.driveName{display:flex;align-items:center;font-size:16px;line-height:21px;font-weight:600;letter-spacing:-.24px;gap:8px;white-space:nowrap}
+.driveName svg{color:var(--c)}
+.pathLabel{max-width:100%;font-size:13px;font-weight:450;line-height:21px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#f1f5ffdd}
+.free{font-weight:450;letter-spacing:-1.6px;font-size:clamp(31px,3.15vw,39px);line-height:1.15;margin:23px 0 3px;white-space:nowrap}
+.free span{font-size:.58em;font-weight:500;letter-spacing:-.6px}
+.capacity{font-size:13px;letter-spacing:-.12px;color:#f3f7ffdf;line-height:19px;white-space:nowrap}
+.dial{width:80px;height:80px;position:relative;display:grid;place-content:center;text-align:center;line-height:1.1;margin-top:8px}
+.dial svg{width:100%;height:100%;position:absolute;inset:0;top:0;left:0;stroke-width:5.7px;color:var(--c);transform:translateZ(0)}
+.dial strong{letter-spacing:-.45px;font-weight:580;font-size:19px}.dial strong small{font-size:13px;color:inherit;margin-left:1px}
+.dial span{margin-top:3px;color:#e5edfcda;font-size:11px}
+#library{background:linear-gradient(140deg,#07112854,#080e2238);overflow:hidden}
+#library .labels{background:transparent;color:#e5eeffce;font-weight:500;padding:15px 23px 11px}
+#library .row{border:0;min-height:80px}#library .row:after{content:"";position:absolute;top:0;left:23px;right:23px;height:1px;background:#ffffff20;pointer-events:none}
+#library .tag{background:none;padding:0;letter-spacing:.1px;font-weight:550}
+#library .tag:before{width:7px;height:7px}
+#library .name{font-weight:580}#library .cover{border-radius:13px;box-shadow:0 2px 6px #030c171f,0 0 0 1px #ffffff26}
+#library .path{color:#e0e9fbce}
+#progress{background-color:#081e3c69}
+#count{background:#ffffff17;border-radius:99px;color:#eef6ff;font-size:13px;padding:3px 9px}
+.modes,.search{background:#07122540}
+body:after{box-shadow:inset 0 1px 1px #ffffff4d,inset 0 -1px 1px #c5e1ff3d,inset 1px 0 2px #a5ceff20,inset -1px 0 2px #d4f4ff2e}
+@media(min-width:1000px){.disks.trio{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:1120px){.disk{padding:18px 19px}.dial{width:72px;height:72px}.volumeRight{min-width:72px}.free{font-size:31px}}
+@media(min-width:701px) and (max-width:999px){.disks.trio{grid-template-columns:repeat(2,minmax(0,1fr))}.trio .disk:last-child{grid-column:1/-1}}
+@media(max-width:700px){.disks{grid-template-columns:1fr;gap:12px}.disk{padding:15px 19px}.free{margin-top:10px;font-size:29px}.dial{width:62px;height:62px}.dial strong{font-size:16px}.dial span{font-size:10px}#library .row:after{left:16px;right:16px}}
+@media(max-width:365px){.volumeRight{min-width:53px}.free{font-size:26px}.capacity{font-size:12px}}
+/* Adapted from the user's Generate button. Keep the shadow outside the moving face. */
+@property --angle-1{syntax:"<angle>";inherits:false;initial-value:-75deg}
+@property --angle-2{syntax:"<angle>";inherits:false;initial-value:-45deg}
+.button-wrap{
+ --time:400ms;--ease:cubic-bezier(.25,1,.5,1);
+ position:relative;display:inline-flex;flex:none;align-items:center;justify-content:center;
+ pointer-events:none;isolation:isolate;border-radius:999px;font-size:14px;
+ transition:transform var(--time) var(--ease)
+}
+.move-slot{justify-self:end}
+.button-shadow{
+ position:absolute;z-index:0;inset:-1em;top:-1em;left:-1em;right:-1em;bottom:-1em;
+ border-radius:999px;pointer-events:none;overflow:hidden;filter:blur(max(2px,.125em));
+ transition:filter var(--time) var(--ease)
+}
+.button-shadow:after{
+ content:"";position:absolute;top:1.5em;left:1.125em;box-sizing:border-box;
+ width:calc(100% - 2.25em);height:calc(100% - 2.25em);padding:.14em;border-radius:inherit;
+ background:linear-gradient(180deg,#00000065,#02061245);
+ transition:top var(--time) var(--ease),opacity var(--time) var(--ease)
+}
+.button-wrap .glassbtn{
+ --bw:1px;--wash:transparent;
+ pointer-events:auto;position:relative;z-index:2;display:inline-flex;justify-content:center;align-items:center;
+ color:#f9fbff;font-size:1em;font-weight:550;letter-spacing:-.24px;
+ border:0;padding:0;min-height:39px;height:41px;border-radius:999px;overflow:visible;
+ background:linear-gradient(-75deg,#ffffff0d,#ffffff30,#ffffff0d),var(--wash);
+ box-shadow:inset 0 .125em .125em #00000014,inset 0 -.125em .125em #ffffff80,
+    0 .25em .125em -.125em #0003,inset 0 0 .1em .2em #ffffff29;
+ -webkit-backdrop-filter:blur(2px);backdrop-filter:blur(2px);
+ transition:transform var(--time) var(--ease),box-shadow var(--time) var(--ease),backdrop-filter var(--time) var(--ease);
+ -webkit-tap-highlight-color:transparent
+}
+.button-face{
+ position:relative;display:inline-flex;align-items:center;justify-content:center;gap:8px;
+ height:100%;width:100%;padding:0 1.32em;border-radius:inherit;pointer-events:none;
+ text-shadow:0 .23em .065em #02051342,0 1px 3px #01061966;user-select:none;
+ transition:text-shadow var(--time) var(--ease)
+}
+.button-face,.driveName{gap:0}
+.button-face svg+span,.button-face span+svg{margin-left:8px}
+.driveName svg{margin-right:8px}
+@media(max-width:700px){.ops .button-face span{margin-left:0}}
+.button-face:after{
+ --angle-2:-45deg;
+ content:"";position:absolute;inset:1px;top:1px;left:1px;bottom:1px;right:1px;
+ border-radius:inherit;pointer-events:none;mix-blend-mode:screen;
+ background:linear-gradient(var(--angle-2),#fff0,#ffffff73 40% 50%,#fff0 55%) 0% 50% / 200% 200% no-repeat;
+ transition:background-position 500ms var(--ease),--angle-2 500ms var(--ease)
+}
+.glassbtn:after{
+ --angle-1:-75deg;
+ content:"";position:absolute;top:calc(-.5 * var(--bw));left:calc(-.5 * var(--bw));
+ width:calc(100% + var(--bw));height:calc(100% + var(--bw));box-sizing:border-box;
+ padding:var(--bw);border-radius:inherit;pointer-events:none;
+ background:conic-gradient(from var(--angle-1),#0307188a,#03071800 5% 40%,#0307188a 50%,#03071800 60% 95%,#0307188a),linear-gradient(#ffffffa8,#ffffff7d);
+ box-shadow:inset 0 0 0 .5px #fff6;
+ transition:--angle-1 500ms ease
+}
+.button-shadow:after,.glassbtn:after{
+ -webkit-mask:linear-gradient(#fff 0 0) content-box,linear-gradient(#fff 0 0);
+ mask:linear-gradient(#fff 0 0) content-box,linear-gradient(#fff 0 0);
+ -webkit-mask-composite:xor;mask-composite:exclude
+}
+.button-wrap .glassbtn:hover:not(:disabled){
+ transform:scale(.975);filter:none;backdrop-filter:blur(.01em);
+ box-shadow:inset 0 .125em .125em #0001,inset 0 -.125em .125em #ffffff80,0 .15em .05em -.1em #0004,inset 0 0 .05em .1em #ffffff70
+}
+.glassbtn:hover:not(:disabled) .button-face{text-shadow:.025em .025em .025em #02051463}
+.glassbtn:hover:not(:disabled) .button-face:after{background-position:25% 50%}
+.glassbtn:hover:not(:disabled):after{--angle-1:-125deg}
+.glassbtn:hover:not(:disabled)+.button-shadow{filter:blur(2px)}
+.glassbtn:hover:not(:disabled)+.button-shadow:after{top:1.125em}
+.button-wrap:has(.glassbtn:active:not(:disabled)){transform:rotate3d(1,0,0,25deg)}
+.button-wrap .glassbtn:active:not(:disabled){
+ box-shadow:inset 0 .125em .125em #0001,inset 0 -.125em .125em #ffffff80,0 .125em .125em -.125em #0003,inset 0 0 .1em .25em #ffffff2f,0 .225em .05em #0001,0 .25em 0 #ffffffbf,inset 0 .25em .05em #0002
+}
+.glassbtn:active:not(:disabled):after{--angle-1:-75deg}
+.glassbtn:active:not(:disabled) .button-face{text-shadow:.025em .25em .05em #0004}
+.glassbtn:active:not(:disabled) .button-face:after{background-position:50% 15%;--angle-2:-15deg}
+.glassbtn:active:not(:disabled)+.button-shadow:after{top:1.5em;opacity:.75}
+.glassbtn:disabled+.button-shadow{opacity:.3}
+.button-wrap .square .button-face{padding:0}
+.button-wrap .move{height:39px;min-width:118px}
+.button-wrap .move.up{--wash:#79bcff17}
+.button-wrap .move.down{--wash:#83ffdf18}
+.button-wrap .primary{--wash:#258dff77}
+.button-wrap .danger{--wash:#c74e4266}
+.ops .button-wrap[hidden]+.button-wrap{margin-left:0}
+.pair>.button-wrap{margin-left:10px}
+@supports not selector(:has(button:active)){.button-wrap .glassbtn:active:not(:disabled){transform:rotateX(25deg) scale(.975)}}
+@media(max-width:890px){.button-wrap .move{min-width:101px}.button-face{padding-inline:1em}.button-wrap{font-size:13px}}
+@media(max-width:700px){.button-wrap .glassbtn{height:37px;min-height:37px}.ops .button-face{padding:0}}
+@media (prefers-reduced-motion:reduce){.button-wrap,.button-wrap .glassbtn{transform:none!important}.button-wrap *:after{transition:none!important}}
+#grab.pan{cursor:grab;user-select:none;touch-action:none}
+#grab.pan:active{cursor:grabbing}
+#grab.pan *{pointer-events:none}
 </style></head>
 <body>
-<canvas id="bg"></canvas><canvas id="optics"></canvas><div id="dark"></div>
-<main>
+<canvas id="bg"></canvas><canvas id="optics"></canvas><canvas id="lite" hidden></canvas><div id="dark"></div>
+<div id="scroll" tabindex="0" role="region" aria-label="Библиотека игр"><main>
 <header>
-<div class="brand"><div class="logo"><svg width="26" height="26" viewBox="0 0 28 28" fill="none" stroke="#fff" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.8"><path d="M4.5 9.5h18l-5-5M23.5 18.5h-18l5 5"/></svg></div><span>Game<b>Shift</b></span><span class="demo" id="demo" hidden>Демо</span></div>
-<div class="ops"><button class="glassbtn" id="refresh" title="Обновить список" aria-label="Обновить"></button><button class="glassbtn square" title="Настройки" aria-label="Настройки" id="settings"></button></div>
-</header>
+<div id="grab" class="pywebview-drag-region"><div class="brand"><div class="logo"><svg width="26" height="26" viewBox="0 0 28 28" fill="none" stroke="#fff" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.8"><path d="M4.5 9.5h18l-5-5M23.5 18.5h-18l5 5"/></svg></div><span>Game<b>Shift</b></span><span class="demo" id="demo" hidden>Демо</span></div></div>
+<div class="ops"><button class="glassbtn" hidden id="demoWall" type="button" title="Открыть картинку только в браузере" aria-label="Выбрать фон"><svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="4"/><circle cx="9" cy="10" r="2"/><path d="m5 18 5-4 3 2 4-5 4 5"/></svg><span class="hideMobile">Выбрать фон</span></button><button class="glassbtn" id="refresh" title="Обновить список" aria-label="Обновить"></button><button class="glassbtn square" title="Настройки" aria-label="Настройки" id="settings"></button></div>
+<div class="frame-tools" role="group" aria-label="Управление окном">
+<button type="button" id="winMin" title="Свернуть" aria-label="Свернуть"><svg viewBox="0 0 20 20"><path d="M4 10.5h12"/></svg></button>
+<button type="button" id="winMax" title="Развернуть" aria-label="Развернуть">
+<svg viewBox="0 0 20 20" id="maxMark"><rect x="4" y="4" height="12" width="12" rx="2.2"/></svg>
+<svg viewBox="0 0 20 20" id="restoreMark"><path d="M7.5 4V3.5Q7.5 2.5 9 2.5h7Q17.5 2.5 17.5 4v7q0 1.5-1.5 1.5h-.5"/><rect x="2.5" y="7.5" width="10" height="10" rx="1.7"/></svg>
+</button>
+<button type="button" id="winClose" title="Закрыть" aria-label="Закрыть окно"><svg viewBox="0 0 20 20"><path d="m4.5 4.5 11 11m0-11-11 11"/></svg></button>
+</div></header>
 <section class="disks" id="drives"></section>
 <div id="progress" class="panel" role="status" hidden></div>
 <div id="notice" role="alert" hidden></div>
@@ -1132,7 +1468,7 @@ h1{font-size:22px}.grid{grid-template-columns:1fr auto auto;gap:12px}.labels{dis
 <div class="group"><div class="modes" id="filters"></div><label class="search"><span id="lens"></span><input id="q" type="search" aria-label="Поиск по названию" placeholder="Найти игру…" autocomplete="off"></label></div></div>
 <section class="panel lens" id="library"></section>
 <footer><span id="legend" class="withIcon"></span><button class="bare" id="add"></button></footer>
-</main>
+</main></div>
 <dialog id="dlg" aria-labelledby="title"><div class="spread"><h2 id="title"></h2><button class="bare" id="x" aria-label="Закрыть"></button></div>
 <div id="details"></div><p id="issue" class="warning" role="alert" hidden></p><div id="buttons" class="actions"></div></dialog>
 <div id="toast" hidden role="status"></div>
@@ -1200,36 +1536,79 @@ art.counter=0;
 </script>
 <script id="fragment" type="x-shader/x-fragment">
 precision highp float;
-uniform vec2 res;
-uniform vec2 point;
-uniform vec4 box;
-uniform float rad;
-uniform float scale;
-uniform sampler2D wide;
-uniform sampler2D soft;
+uniform vec2 res,point;
+uniform vec4 box,crop,profile,material;
+uniform float rad,scale;
+uniform sampler2D wide,soft;
+float luma(vec3 x){return dot(x,vec3(.2126,.7152,.0722));}
 void main(){
-    vec2 uv=vec2(gl_FragCoord.x,res.y-gl_FragCoord.y)/res;
-    vec2 pos=uv*res;
-    vec2 v=pos-box.xy;
-    vec2 edge=abs(v)-box.zw+rad;
-    float depth=rad-length(max(edge,0.0))-min(0.0,max(edge.x,edge.y));
-    if(depth<0.0)discard;
-    vec2 nn=0.5*(edge+sqrt(edge*edge+vec2(12.0)));
-    vec2 normal=normalize(sign(v)*nn+vec2(0.00001));
-    float t=clamp(1.0-depth/(27.0*scale),0.,1.);
-    float fold=pow(t,5.0);
-    float bell=6.75*(1.-t)*t*t;
-    vec2 offset=(normal*(bell*28.-fold*14.)+v/box.zw*4.)*scale/res;
-    vec2 c=normal*1.35*t*scale/res;
-    vec2 p=uv+offset;
-    vec3 split=vec3(texture2D(wide,p+c).r,texture2D(wide,p).g,texture2D(wide,p-c).b);
-    vec3 base=mix(texture2D(soft,p).rgb,split,0.12+0.72*t*t);
-    float glint=dot(normal,normalize(vec2(-.48,-.88)));
-    float shine=pow(max(0.,glint),2.)+.54*pow(max(0.,-glint),3.);
-    float cursor=exp(-length(point-pos)/(128.*scale));
-    base*=1.-.20*bell;
-    base+=vec3(.86,.95,1.)*((.10+.35*shine+.28*cursor)*fold+(.025+.14*shine)*t*t+.14*cursor);
-    gl_FragColor=vec4(base,smoothstep(0.,1.4*scale,depth));
+ vec2 pos=vec2(gl_FragCoord.x,res.y-gl_FragCoord.y);
+ vec2 p=(pos-box.xy)/scale,halfSize=box.zw/scale;
+ float r=rad/scale;
+ vec2 distanceXY=halfSize-abs(p);
+ vec2 q=r-distanceXY;
+ float d=r-length(max(q,0.))-min(0.,max(q.x,q.y));
+ bool frame=material.w<.5;
+ bool small=material.w>2.5;
+ if(d<0. || (frame&&d>profile.x))discard;
+ vec2 g=.5*(q+sqrt(q*q+vec2(4.)));
+ vec2 normal=normalize(sign(p)*g+vec2(.0001));
+ vec2 rel=p/max(halfSize,vec2(1.));
+ vec2 delta=(point-pos)/scale;
+ float nearLight=exp(-dot(delta,delta)/(small?5600.:41500.));
+ float power=material.y*(1.+nearLight*(.075+.13*material.z));
+ // Broad continuous shoulders. At the join both the displacement and its
+ // first derivative go to zero. No normal discontinuity along corner bisectors.
+ vec2 width=min(halfSize,vec2(profile.x));
+ vec2 u=clamp(1.-distanceXY/width,0.,1.);
+ vec2 curve=u*u*(1.65-.65*u);
+ vec2 reach=min(halfSize*.76,vec2(profile.y))*power;
+ vec2 pixel=crop.zw*scale/res;
+ vec2 original=crop.xy+crop.zw*pos/res;
+ vec2 space=mix(original,1.-original,step(vec2(0.),p))/pixel-distanceXY;
+ // Near a monitor boundary reduce excursion smoothly, without smearing a clamped texel.
+ vec2 available=max(vec2(0.),space);
+ vec2 amount=min(reach,available*.92);
+ vec2 shift=sign(p)*amount*curve*(1.-.24*rel.yx*rel.yx);
+ // A shallow dome links the centre to the curved sides.
+ float dome=1.-(1.-pow(abs(rel.x),4.))*(1.-pow(abs(rel.y),4.));
+ shift+=rel*profile.w*(.18+.82*dome)*power;
+ shift-=sign(p)*max(vec2(0.),reach-amount)*curve*.145;
+ // Soft, local drag in the surrounding glass. Its envelope vanishes at the edge.
+ if(!frame){
+  shift+=delta*(.055+.065*material.z)*nearLight*power*smoothstep(0.,24.,d);
+ }
+ vec2 uv=original+shift*pixel;
+ float roll=max(curve.x,curve.y);
+ vec2 fringe=normal*pixel*.34*power*roll;
+ vec3 detail=texture2D(wide,uv).rgb;
+ if(roll>.01){
+  detail.r=texture2D(wide,uv+fringe).r;
+  detail.b=texture2D(wide,uv-fringe).b;
+ }
+ vec3 haze=texture2D(soft,uv).rgb;
+ float f=exp(-d/(small?3.5:9.5));
+ float rim=exp(-d*1.35);
+ float lightness=luma(haze);
+ float protect=frame?0.:.36*smoothstep(.22,.96,lightness);
+ vec3 glass=mix(detail,haze,profile.z*(1.-.6*roll));
+ float falloff=smoothstep(0.,1.,1.-d/profile.x);
+ float shade=material.x*(1.-.4*falloff);
+ glass=mix(glass,vec3(.012,.039,.102),shade)*(1.-protect);
+ glass=mix(vec3(luma(glass)),glass,1.+.17*falloff);
+ vec2 dir=delta/max(1.,length(delta));
+ float cosine=dot(normal,normalize(vec2(-.52,-.96)+.55*nearLight*dir));
+ float highlight=.18+.54*pow(max(cosine,0.),3.)+.30*pow(max(-cosine,0.),4.);
+ float sheen=(.15+.75*highlight+.31*nearLight)*(.58*rim+.108*f);
+ vec3 reflection=texture2D(soft,uv+normal*pixel*profile.y*.45).rgb;
+ glass+=reflection*(.08*falloff+.16*f);
+ glass+=vec3(.89,.94,1.)*(sheen+.073*nearLight*falloff+.065*material.z*nearLight);
+ if(!frame){
+  glass+=vec3(.92,.96,1.)*(.053+.025*(1.-lightness)+.029*nearLight);
+  glass+=.029*vec3(.85,.91,1.)*(1.-rel.y);
+ }
+ float alpha=frame?smoothstep(0.,.44,falloff):smoothstep(0.,1.,d*scale);
+ gl_FragColor=vec4(clamp(glass,0.,1.)*alpha,alpha);
 }
 </script>
 <script>
@@ -1267,13 +1646,82 @@ function aurora(){
  }
  return a
 }
+const NATIVE=document.documentElement.dataset.shell==='native';
+function frameIcon(on){
+ const max=$('winMax');
+ if(!max)return;
+ document.documentElement.classList.toggle('zoomed',!!on);
+ max.title=on?'Восстановить':'Развернуть';max.setAttribute('aria-label',max.title)
+}
+const demoPan={x:0,y:0,limit:128};
+function screenFallback(){
+ const dpr=window.devicePixelRatio||1;
+ const width=innerWidth,height=innerHeight;
+ if(!NATIVE&&location.protocol==='file:'){
+  const pad=demoPan.limit;
+  return {x:pad+demoPan.x,y:pad+demoPan.y,w:width,h:height,
+    monitors:[[0,0,width+pad*2,height+pad*2]],mode:'fill',color:'#101b37'}
+ }
+ const w=screen.width||width,h=screen.height||height;
+ const border=NATIVE?0:Math.max(0,(outerWidth-width)*.5);
+ const caption=NATIVE?0:Math.max(0,outerHeight-height-border);
+ const x=window.screenX||0,y=window.screenY||0;
+ const l=Number.isFinite(screen.left)?screen.left:Math.floor((x+width/2)/w)*w;
+ const t=Number.isFinite(screen.top)?screen.top:Math.floor((y+height/2)/h)*h;
+ return {x:Math.round((x+border)*dpr),y:Math.round((y+caption)*dpr),
+  w:Math.round(width*dpr),h:Math.round(height*dpr),
+  monitors:[[Math.round(l*dpr),Math.round(t*dpr),Math.round(w*dpr),Math.round(h*dpr)]],mode:'fill',color:'#101b37'}
+}
+function desktopBounds(rects){
+ const l=Math.min(...rects.map(r=>r[0])),t=Math.min(...rects.map(r=>r[1]));
+ return [l,t,Math.max(...rects.map(r=>r[0]+r[2]))-l,Math.max(...rects.map(r=>r[1]+r[3]))-t]
+}
+function fitWall(w,h,r,mode){
+ const [x,y,a,b]=r;
+ if(mode==='stretch')return r.slice();
+ const k=mode==='center'?1:mode==='fit'?Math.min(a/w,b/h):Math.max(a/w,b/h);
+ const dw=Math.round(w*k),dh=Math.round(h*k);
+ return [x+Math.round((a-dw)/2),y+Math.round((b-dh)/2),dw,dh]
+}
+function viewportUV(g,bounds,fx=1,fy=1){
+ const [left,top,width,height]=bounds;
+ return [(g.x-left)/width,(g.y-top)/height,g.w*fx/width,g.h*fy/height]
+}
+function composite(picture,g,mode,limit){
+ const b=desktopBounds(g.monitors),[left,top,width,height]=b;
+ const f=Math.min(1,limit/width,limit/height,Math.sqrt(10500000/(width*height)));
+ const surface=document.createElement('canvas');
+ surface.width=Math.max(1,Math.round(width*f));surface.height=Math.max(1,Math.round(height*f));
+ const cx=surface.getContext('2d',{alpha:false});
+ cx.scale(surface.width/width,surface.height/height);cx.translate(-left,-top);
+ cx.fillStyle=g.color;cx.fillRect(...b);
+ if(mode==='tile'){
+  cx.fillStyle=cx.createPattern(picture,'repeat');cx.fillRect(...b)
+ }else{
+  for(const r of mode==='span'?[b]:g.monitors){
+   cx.save();cx.beginPath();cx.rect(...r);cx.clip();
+   cx.drawImage(picture,...fitWall(picture.width,picture.height,r,mode));cx.restore()
+  }
+ }
+ return {surface,b}
+}
+
 const light=(()=>{
  const bg=$('bg'),canvas=$('optics'),ctx=bg.getContext('2d');
  let picture=null,defaultArt=null,gl=null,program,U={},ratio=1,pointer=[-500,-500],scheduled=0,tex=[],wallVersion=0;
- function fallback(){gl=null;document.documentElement.classList.remove('optical');canvas.hidden=true}
+ let liteCtx=null;
+ function fallback(){
+  gl=null;canvas.hidden=true;
+  const css=document.documentElement.classList;
+  css.remove('optical');
+  if(liteCtx)return;
+  const lite=$('lite');
+  liteCtx=lite.getContext('2d');
+  if(liteCtx){lite.hidden=false;css.add('lite')}
+ }
  function init(){
   try{
-   gl=canvas.getContext('webgl',{alpha:true,premultipliedAlpha:false,antialias:false,depth:false,stencil:false,preserveDrawingBuffer:true});
+   gl=canvas.getContext('webgl',{alpha:true,premultipliedAlpha:true,antialias:false,depth:false,stencil:false,preserveDrawingBuffer:false});
    if(!gl)return fallback();
    program=gl.createProgram();
    function compile(type,src){
@@ -1289,80 +1737,295 @@ const light=(()=>{
    gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());
    gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,1,-1,-1,1,1,1]),gl.STATIC_DRAW);
    gl.enableVertexAttribArray(v);gl.vertexAttribPointer(v,2,gl.FLOAT,false,0,0);
-   for(const name of ['res','point','box','rad','scale','wide','soft'])U[name]=gl.getUniformLocation(program,name);
+   for(const name of ['res','point','box','crop','rad','scale','wide','soft','profile','material'])U[name]=gl.getUniformLocation(program,name);
    tex=[gl.createTexture(),gl.createTexture()];gl.uniform1i(U.wide,0);gl.uniform1i(U.soft,1);
+   gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
    canvas.hidden=false;document.documentElement.classList.add('optical')
   }catch(e){fallback()}
  }
- function resize(){
-  const w=innerWidth,h=innerHeight;if(!picture||w<2||h<2)return;
-  ratio=Math.min(1.5,devicePixelRatio||1,2400/Math.max(w,h));
-  const W=bg.width=Math.round(w*ratio),H=bg.height=Math.round(h*ratio);
-  const z=Math.max(W/picture.width,H/picture.height);
-  ctx.drawImage(picture,(W-picture.width*z)/2,(H-picture.height*z)/2,picture.width*z,picture.height*z);
-  if(!gl)return;
+ let latest=screenFallback(),nativeOK=false,board=null,displayKey='',needsView=true,stream=null;
+ let uv=[0,0,1,1];
+ function mapTextures(){
   try{
-   canvas.width=W;canvas.height=H;
-   gl.viewport(0,0,W,H);gl.useProgram(program);gl.uniform2f(U.res,W,H);gl.uniform1f(U.scale,ratio);
-   const soft=document.createElement('canvas');soft.width=Math.ceil(W/3);soft.height=Math.ceil(H/3);
-   const s=soft.getContext('2d');s.filter='blur('+Math.max(3,ratio*5)+'px)';
-   s.drawImage(bg,-14,-14,soft.width+28,soft.height+28);
+   const a=board.surface,soft=document.createElement('canvas');
+   soft.width=Math.ceil(a.width/3);soft.height=Math.ceil(a.height/3);
+   const s=soft.getContext('2d');s.filter='blur(1.25px)';
+   s.drawImage(a,0,0,soft.width,soft.height);s.filter='none';
+   s.globalCompositeOperation='destination-over';s.drawImage(a,0,0,soft.width,soft.height);
+   board.soft=soft;if(!gl)return;
    for(let i=0;i<2;i++){
     gl.activeTexture(gl.TEXTURE0+i);gl.bindTexture(gl.TEXTURE_2D,tex[i]);
-    gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,i?soft:bg);
+    gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,i?soft:a);
     for(const mode of [gl.TEXTURE_MAG_FILTER,gl.TEXTURE_MIN_FILTER])gl.texParameteri(gl.TEXTURE_2D,mode,gl.LINEAR);
     for(const mode of [gl.TEXTURE_WRAP_S,gl.TEXTURE_WRAP_T])gl.texParameteri(gl.TEXTURE_2D,mode,gl.CLAMP_TO_EDGE)
    }
    if(gl.getError()!==gl.NO_ERROR)throw Error('Texture');
-   redraw()
   }catch(e){fallback()}
  }
- function paint(){
-  scheduled=0;if(!gl||document.hidden)return;
+ function updateView(){
+  if(!picture)return;
+  const w=bg.clientWidth||innerWidth,h=bg.clientHeight||innerHeight;
+  if(w<2||h<2||!innerWidth||!innerHeight)return;
+  const g=latest,mode=picture===defaultArt?'fill':g.mode;
+  const signature=JSON.stringify([g.monitors,mode,g.color]);
+  if(!board||signature!==displayKey){
+   displayKey=signature;
+   board=composite(picture,g,mode,gl?Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE),8192):8192);
+   mapTextures()
+  }
+  ratio=Math.min(1.75,devicePixelRatio||1,3200/Math.max(w,h));
+  const W=Math.round(w*ratio),H=Math.round(h*ratio);
+  if(bg.width!==W||bg.height!==H){bg.width=W;bg.height=H}
+  uv=viewportUV(g,board.b,w/innerWidth,h/innerHeight);
+  // Crop the same screen pixels for the ordinary background and the glass shader.
+  const [u,v,du,dv]=uv;
+  ctx.fillStyle=g.color;ctx.fillRect(0,0,W,H);
+  ctx.drawImage(board.surface,-W*u/du,-H*v/dv,W/du,H/dv);
+  if(!gl)return;
+  if(canvas.width!==W||canvas.height!==H){canvas.width=W;canvas.height=H}
+  gl.viewport(0,0,W,H);gl.useProgram(program);
+  gl.uniform2f(U.res,W,H);gl.uniform1f(U.scale,ratio);gl.uniform4fv(U.crop,uv)
+ }
+ function resize(){
+  if(!nativeOK)latest=screenFallback();
+  needsView=true;redraw()
+ }
+ function gotFrame(g){
+  if(g.w<=0||g.h<=0||!g.monitors||!g.monitors.length)return;
+  latest=g;nativeOK=true;
+  frameIcon(g.maximized);needsView=true;redraw()
+ }
+ function connect(){
+  if(!NATIVE||!window.EventSource||stream)return;
+  stream=new EventSource('./geometry');
+  stream.onmessage=e=>{try{gotFrame(JSON.parse(e.data))}catch(err){nativeOK=false}};
+  stream.onerror=()=>{nativeOK=false;resize()}
+ }
+ let prevFallback='';
+ function moved(){
+  if(nativeOK||document.hidden)return;
+  const key=[window.screenX,window.screenY,innerWidth,innerHeight,devicePixelRatio,screen.width,screen.height].join(',');
+  if(prevFallback!==key){prevFallback=key;resize()}
+ }
+ if(NATIVE||location.protocol!=='file:'){
+  setInterval(moved,32);
+  addEventListener('pagehide',()=>{if(stream){stream.close();stream=null}});
+  addEventListener('pageshow',connect);connect()
+ }
+ // Distances are CSS pixels. A flat central pane keeps the desktop registration exact.
+ // [width of curved zone, sample reach, diffusion, dome displacement]
+ const forms=[[88,53,.13,0],[74,47,.68,5],[64,32,.84,0],[19,10,.39,1.3]];
+ const scroll=$('scroll');
+ let shade=.42,strength=1,pressed=0,pressure=0,hover=null;
+ let target=pointer,previous=0;
+ function aim(x,y){
+  target=[x,y];
+  if(pointer[0]===-500)pointer=target
+ }
+ function surfaces(){
+  const items=[];
+  for(const el of document.querySelectorAll('main .lens,main .search,main .modes,main #progress')){
+   const r=el.getBoundingClientRect();
+   if(r.bottom<0||r.top>innerHeight||r.right<0||!r.height||!r.width)continue;
+   const kind=el.id==='library'?2:el.classList.contains('panel')?1:3;
+   const radius=kind===3?r.height*.5:(el.id==='progress'?20:29);
+   items.push([r.left,r.top,r.width,r.height,radius,kind])
+  }
+  // Draw the window first so it never covers the interior lenses.
+  const radius=document.documentElement.classList.contains('zoomed')?0:12;
+  items.unshift([0,0,innerWidth,innerHeight,radius,0]);
+  return items
+ }
+ function gpu(items){
   gl.disable(gl.SCISSOR_TEST);gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT);
   gl.enable(gl.SCISSOR_TEST);gl.uniform2f(U.point,pointer[0]*ratio,pointer[1]*ratio);
-  for(const el of document.querySelectorAll('.lens')){
-   const r=el.getBoundingClientRect();
-   if(r.bottom<0||r.top>innerHeight||!r.height||!r.width)continue;
-   gl.scissor(Math.floor(r.left*ratio),Math.floor(canvas.height-r.bottom*ratio),
-       Math.ceil(r.width*ratio)+1,Math.ceil(r.height*ratio)+1);
-   gl.uniform4f(U.box,(r.left+r.width*.5)*ratio,(r.top+r.height*.5)*ratio,r.width*ratio*.5,r.height*ratio*.5);
-   gl.uniform1f(U.rad,Math.min(26,r.height*.5)*ratio);
-   gl.drawArrays(gl.TRIANGLE_STRIP,0,4)
+  // Only process a perimeter band for the window. Its centre uses the original background.
+  const W=canvas.width,H=canvas.height;
+  function region(x,y,w,h){
+   if(w<=0||h<=0)return;
+   gl.scissor(x,y,w,h);gl.drawArrays(gl.TRIANGLE_STRIP,0,4)
+  }
+  for(const [x,y,w,h,r,k] of items){
+   const f=forms[k];
+   gl.uniform4f(U.box,(x+w*.5)*ratio,(y+h*.5)*ratio,w*ratio*.5,h*ratio*.5);
+   gl.uniform1f(U.rad,Math.min(r,h*.5,w*.5)*ratio);
+   gl.uniform4fv(U.profile,f);
+   gl.uniform4f(U.material,shade,strength,pressure,k);
+   if(k!==0){
+    region(Math.floor(x*ratio),Math.floor(H-(y+h)*ratio),Math.ceil(w*ratio)+1,Math.ceil(h*ratio)+1)
+   }else{
+    const b=Math.min(Math.ceil((f[0]+2)*ratio),Math.floor(W/2),Math.floor(H/2));
+    region(0,0,W,b);region(0,H-b,W,b);
+    region(0,b,b,H-b*2);region(W-b,b,b,H-b*2)
+   }
   }
   gl.disable(gl.SCISSOR_TEST)
  }
- function redraw(){if(!scheduled&&gl)scheduled=requestAnimationFrame(paint)}
+ // Canvas 2D: separable remapping of the same wallpaper. Nonuniform sample
+ // intervals form continuous curves instead of repeating or folding pixels.
+ const strip=document.createElement('canvas'),sctx=strip.getContext('2d');
+ function slices(origin,length,min,max,span,reach,lo,hi){
+  const half=length/2,band=Math.min(half,span);
+  const a=Math.min(reach,Math.max(0,origin-lo)*.92);
+  const b=Math.min(reach,Math.max(0,hi-origin-length)*.92);
+  const map=p=>{
+   const t=Math.max(0,1-Math.min(p-origin,origin+length-p)/band);
+   const v=p<origin+half?-a:b;
+   return p+v*t*t*(1.65-.65*t)
+  };
+  const out=[];
+  let i=Math.max(min,origin),end=Math.min(max,origin+length);
+  while(i<end){
+   const j=Math.min(end,i>=origin+band&&i<origin+length-band?origin+length-band:i+2);
+   if(j<=i)break;
+   out.push([i,j-i,map(i),map(j)-map(i)]);i=j
+  }
+  return out
+ }
+ function software(items){
+  const c=liteCtx;
+  if(!c||!board)return;
+  const W=bg.width,H=bg.height;
+  if(c.canvas.width!==W||c.canvas.height!==H){c.canvas.width=W;c.canvas.height=H}
+  const pad=Math.ceil(125*ratio);
+  if(strip.width!==W||strip.height!==H+2*pad){strip.width=W;strip.height=H+2*pad}
+  c.clearRect(0,0,W,H);
+  for(const bounds of items){
+   const k=bounds[5],f=forms[k];
+   const [x,y,w,h,r]=bounds.slice(0,5).map(a=>Math.round(a*ratio));
+   if(!w||!h)continue;
+   const a=x+w,b=y+h;
+   const radius=Math.min(r,w/2,h/2);
+   c.save();c.beginPath();c.moveTo(x+radius,y);
+   c.arcTo(a,y,a,b,radius);c.arcTo(a,b,x,b,radius);
+   c.arcTo(x,b,x,y,radius);c.arcTo(x,y,a,y,radius);c.closePath();c.clip();
+   const [u,v,du,dv]=uv,src=k===0?board.surface:board.soft;
+   const sx=du*src.width/W,sy=dv*src.height/H;
+   const extent=f[0]*ratio,reach=Math.min(f[1]*ratio*strength,w*.34,h*.34);
+   const left=-u*W/du,top=-v*H/dv,right=(1-u)*W/du,bottom=(1-v)*H/dv;
+   const xs=slices(x,w,0,W,extent,reach,left,right);
+   const ys=slices(y,h,0,H,extent,reach,top,bottom);
+   const sy0=Math.max(-pad,y-pad),sy1=Math.min(H+pad,b+pad);
+   sctx.clearRect(x,sy0+pad,w,sy1-sy0);
+   for(const [i,n,start,size] of xs){
+    sctx.drawImage(src,(start-left)*sx,(sy0-top)*sy,size*sx,(sy1-sy0)*sy,i,sy0+pad,n,sy1-sy0)
+   }
+   for(const [i,n,start,size] of ys){
+    c.drawImage(strip,x,start+pad,w,size,x,i,w,n)
+   }
+   c.fillStyle='rgba(4,11,26,'+Math.min(.9,shade+(k?.035:0))+')';
+   c.fillRect(x,y,w,h);
+   if(k){
+    const glow=c.createLinearGradient(x,y,x,b);
+    glow.addColorStop(0,'#e4f0ff28');glow.addColorStop(1,'#e6f4ff10');
+    c.fillStyle=glow;c.fillRect(x,y,w,h)
+   }
+   const rim=c.createLinearGradient(x,y,a,b);
+   rim.addColorStop(0,'#f4fcff');rim.addColorStop(.34,'#d7eaff51');
+   rim.addColorStop(.68,'#b4d6ff23');rim.addColorStop(1,'#e1f8ffed');
+   c.strokeStyle=rim;
+   for(const [width,alpha] of [[10,.025],[3,.08],[1.5,.4]]){
+    c.lineWidth=width*ratio;c.globalAlpha=alpha;c.stroke()
+   }
+   c.restore()
+  }
+ }
+ function paint(now){
+  scheduled=0;if(document.hidden)return;
+  if(needsView){needsView=false;updateView()}
+  if(!board)return;
+  const dt=Math.max(.001,Math.min(.05,(now-previous)/1000));
+  previous=now;
+  const rate=1-Math.exp(-dt*15);
+  if(pointer!==target){
+   pointer=pointer.map((n,i)=>n+(target[i]-n)*rate);
+   if(Math.hypot(target[0]-pointer[0],target[1]-pointer[1])<.45)pointer=target
+  }
+  pressure+=(pressed-pressure)*rate;
+  if(Math.abs(pressure-pressed)<.012)pressure=pressed;
+  const items=surfaces();
+  if(gl)gpu(items);else software(items);
+  if(gl&&(pointer!==target||pressure!==pressed))redraw()
+ }
+ function redraw(){if(!scheduled)scheduled=requestAnimationFrame(paint)}
  const reduced=window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+ function reset(){
+  pointer=target=[-500,-500];pressed=0;
+  if(hover){hover.style.removeProperty('--mx');hover.style.removeProperty('--my');hover=null}
+  redraw()
+ }
  window.addEventListener('pointermove',e=>{
-  if(reduced)return;
-  pointer=[e.clientX,e.clientY];
+  if(reduced||$('dlg').open)return;
+  aim(e.clientX,e.clientY);
   const panel=e.target.closest('.panel');
+  if(hover&&panel!==hover){hover.style.removeProperty('--mx');hover.style.removeProperty('--my')}
+  hover=panel;
   if(panel){
    const b=panel.getBoundingClientRect();panel.style.setProperty('--mx',e.clientX-b.x+'px');panel.style.setProperty('--my',e.clientY-b.y+'px')
   }
-  redraw()
+  if(gl)redraw()
  },{passive:true});
- window.addEventListener('scroll',redraw,{passive:true});
+ document.documentElement.addEventListener('pointerleave',reset);
+ window.addEventListener('blur',reset);
+ document.addEventListener('pointerdown',e=>{
+  if(!gl||reduced||$('dlg').open||!e.target.closest('button,.search,.disk'))return;
+  aim(e.clientX,e.clientY);pressed=1;redraw()
+ },{passive:true});
+ for(const type of ['pointerup','pointercancel'])window.addEventListener(type,()=>{if(pressed){pressed=0;redraw()}});
+ scroll.addEventListener('scroll',redraw,{passive:true});
  window.addEventListener('resize',resize);
- document.addEventListener('visibilitychange',redraw);
- if(window.ResizeObserver)new ResizeObserver(redraw).observe(document.querySelector('main'));
- canvas.addEventListener('webglcontextlost',fallback);
- function adjust(level){document.documentElement.style.setProperty('--shade',level/100)}
+ document.addEventListener('visibilitychange',resize);
+ if(window.ResizeObserver)new ResizeObserver(resize).observe(document.querySelector('main'));
+ canvas.addEventListener('webglcontextlost',()=>{fallback();resize()});
+ function adjust(level,amount){
+  shade=level/100;strength=Number.isFinite(amount)?Math.min(1.6,Math.max(0,amount/100)):1;
+  document.documentElement.style.setProperty('--shade',shade);redraw()
+ }
  function useDefault(){
   if(!defaultArt)defaultArt=aurora();
-  picture=defaultArt;resize()
+  if(picture!==defaultArt)board=null;picture=defaultArt;resize()
+ }
+ let demoArt=null;
+ function clearDemo(){demoArt=null;wallVersion++;demoPan.x=demoPan.y=0}
+ // In the offline demo the user can move the viewport without moving the browser.
+ if(!NATIVE&&location.protocol==='file:'){
+  const grab=$('grab'),limit=demoPan.limit;
+  let start=null;
+  const bound=x=>Math.max(-limit,Math.min(limit,x));
+  grab.title='Потяни, чтобы посмотреть преломление фона. Двойной щелчок вернёт фон в центр.';
+  grab.classList.add('pan');
+  grab.addEventListener('pointerdown',e=>{
+   if(e.button!==0||start)return;
+   grab.setPointerCapture(e.pointerId);
+   start=[e.pointerId,e.clientX-demoPan.x,e.clientY-demoPan.y]
+  });
+  grab.addEventListener('pointermove',e=>{
+   if(!start||start[0]!==e.pointerId)return;
+   demoPan.x=bound(e.clientX-start[1]);demoPan.y=bound(e.clientY-start[2]);resize()
+  });
+  grab.addEventListener('lostpointercapture',()=>{start=null});
+  grab.addEventListener('dblclick',()=>{demoPan.x=demoPan.y=0;resize()})
+ }
+ async function demoImage(file){
+  if(LIVE||file.size>36*1024*1024||!['image/png','image/jpeg','image/webp','image/bmp'].includes(file.type))throw Error('Image');
+  const v=++wallVersion,img=new Image(),url=URL.createObjectURL(file);
+  try{
+   await new Promise((ok,fail)=>{img.onload=ok;img.onerror=fail;img.src=url});
+   if(v!==wallVersion)return;
+   demoArt=picture=img;board=null;resize()
+  }finally{URL.revokeObjectURL(url)}
  }
  function load(cfg){
-  adjust(cfg.shade);const v=++wallVersion;
+  adjust(cfg.shade,cfg.bend);const v=++wallVersion;
+  if(!LIVE&&demoArt){picture=demoArt;resize();return}
   if(!LIVE||!cfg.wall){useDefault();return}
   const img=new Image();
-  img.onload=()=>{if(v===wallVersion){picture=img;resize()}};
+  img.onload=()=>{if(v===wallVersion){picture=img;board=null;resize()}};
   img.onerror=()=>{if(v===wallVersion)useDefault()};
   img.src='./wall?v='+v
  }
  init();
- return {load,adjust,redraw,hasWall:()=>picture!==defaultArt}
+ return {load,adjust,redraw,demoImage,clearDemo,renderer:()=>gl?'WebGL':'Canvas 2D',hasWall:()=>picture!==defaultArt}
 })();
 
 const LIVE=location.protocol==='http:'&&location.hostname==='127.0.0.1'&&location.pathname.startsWith('/glass/');
@@ -1392,33 +2055,78 @@ async function call(route,body={}){
  return result.data
 }
 function demoModel(){
- const c='C:'+slash+'Games',d='D:'+slash+'Games',y='D:'+slash+'NY_games';
+ const c='C:'+slash+'Games',d='D:'+slash+'Games',y='D:'+slash+'NY_games',e='E:'+slash+'Games';
  const examples=[
   ['Hogwarts Legacy',92.69,c,d,'Hogwarts Legacy Complete'],
   ['Call of Duty: Modern Warfare',72.91,y,y,'Call.of.Duty.Modern.Warfare.4.Campaign'],
   ['Cyberpunk 2077',85.23,c,c,'Cyberpunk 2077'],
-  ['Red Dead Redemption 2',119.57,d,d,'Red Dead Redemption 2'],
+  ['Red Dead Redemption 2',119.57,e,e,'Red Dead Redemption 2'],
   ['Forza Horizon 5',132.46,d,c,'Forza Horizon 5']
  ];
  const games=examples.map(([name,size,orig,real,f],art)=>({
   name,art,size:size*GB,home:orig+slash+f,path:real+slash+f,drive:real.slice(0,2),
   link:orig!==real,kind:orig===real?'Папка':'Junction',key:String(art),
-  dest:(orig===real?(real===c?d:c):orig)+slash+f,target:real===c?'D:':'C:'
+  dest:(orig===real?(real===c?d:c):orig)+slash+f,target:orig!==real?orig.slice(0,2):real===c?'D:':'C:'
  }));
- return {cfg:{ssd:c,hdd:d,extra:[y],threads:2,full:true,wall:false,shade:32},games,
-  drives:[{role:'SSD',id:'C:',free:128.35*GB,total:500*GB,root:c},{role:'HDD',id:'D:',free:847.62*GB,total:2000*GB,root:d}],warnings:[]}
+ return {cfg:{ssd:c,hdd:d,extra:[y,e],threads:2,full:true,wall:false,shade:32,bend:100},games,
+  drives:[{role:'SSD',id:'C:',free:128.35*GB,total:500*GB,root:c},{role:'HDD',id:'D:',free:847.62*GB,total:2000*GB,root:d},{role:'Диск',id:'E:',free:614.25*GB,total:880.58*GB,root:e}],warnings:[]}
 }
+// Adapt the supplied button-wrap / button / face / button-shadow to dynamic controls.
+// The original button keeps its ID, semantics, keyboard focus and click handlers.
+function glassButton(button){
+ if(button.parentElement?.classList.contains('button-wrap'))return;
+ const wrap=document.createElement('span');
+ wrap.className='button-wrap'+(button.classList.contains('move')?' move-slot':'');
+ wrap.hidden=button.hidden;
+ const face=document.createElement('span');face.className='button-face';
+ while(button.firstChild)face.appendChild(button.firstChild);
+ const shadow=document.createElement('span');
+ shadow.className='button-shadow';shadow.setAttribute('aria-hidden','true');
+ button.before(wrap);button.appendChild(face);wrap.append(button,shadow)
+}
+function dressButtons(root){root.querySelectorAll('button.glassbtn').forEach(glassButton)}
 function diskCards(){
- $('drives').innerHTML=data.drives.map(d=>{
-  const h=d.role==='HDD';
-  return '<div class="disk panel lens '+(h?'hdd':'')+'"><div class="spread"><div class="flex"><div class="diskpic">'+icon(h?'hdd':'ssd',27)+'</div><div><div class="driveName">'+esc(d.role+' '+d.id)+'</div><div class="pathLabel" title="'+esc(d.root)+'">'+esc(d.root)+'</div></div></div><div class="free">'+fmt(d.free)+'<small>свободно</small></div></div><div class="track"><div class="used" style="width:'+Math.min(100,Math.max(0,100*(1-d.free/d.total)))+'%"></div></div><div class="trackinfo"><span>Занято '+fmt(d.total-d.free)+'</span><span>Всего '+fmt(d.total)+'</span></div></div>'
+ const drives=$('drives');
+ drives.classList.toggle('trio',data.drives.length===3);
+ drives.innerHTML=data.drives.map(d=>{
+  const style=d.role==='HDD'?'hdd':d.role==='SSD'?'ssd':'extra';
+  const used=Math.max(0,d.total-d.free);
+  const fraction=d.total?Math.max(0,Math.min(1,used/d.total)):0;
+  const amount=fmt(d.free),split=amount.lastIndexOf(' ');
+  const path=esc(d.root);
+  const label=esc(d.role+' '+d.id);
+  const caption='Занято '+fmt(used)+' из '+fmt(d.total);
+  return '<article class="disk panel lens '+style+'" aria-label="'+label+'">'+
+   '<div class="volume"><div class="driveName">'+icon(style==='ssd'?'ssd':'hdd',20)+label+'</div>'+
+   '<div class="free">'+amount.slice(0,split)+' <span>'+amount.slice(split+1)+'</span></div>'+
+   '<div class="capacity">свободно из '+fmt(d.total)+'</div></div>'+
+   '<div class="volumeRight"><div class="pathLabel" title="'+path+'">'+path+'</div>'+
+   '<div class="dial" title="'+caption+'" aria-label="'+caption+'">'+
+   '<svg width="86" height="86" viewBox="0 0 86 86" fill="none" aria-hidden="true"><circle cx="43" cy="43" r="39" stroke="currentColor" opacity=".16"/>'+
+   '<circle class="arc" cx="43" cy="43" r="39" transform="rotate(-90 43 43)" stroke="currentColor" stroke-linecap="round" stroke-dasharray="'+(fraction*245.044)+' 246" opacity="'+(fraction?1:0)+'"/></svg>'+
+   '<strong>'+Math.round(fraction*100)+'<small>%</small></strong><span>занято</span></div></div></article>'
  }).join('')
 }
+function placePill(){
+ const bar=$('filters'),pill=bar.querySelector('.selected');
+ if(!pill)return;
+ const x=pill.offsetLeft,old=parseFloat(bar.style.getPropertyValue('--pillX'));
+ if(Number.isFinite(old)&&old!==x){
+  bar.style.setProperty('--stretch','1.28');
+  clearTimeout(placePill.timer);
+  placePill.timer=setTimeout(()=>bar.style.setProperty('--stretch','1'),115)
+ }
+ bar.style.setProperty('--pillX',pill.offsetLeft+'px');
+ bar.style.setProperty('--pillW',pill.offsetWidth+'px')
+}
+if(window.ResizeObserver)new ResizeObserver(placePill).observe($('filters'));
+window.addEventListener('resize',placePill);
 function draw(){
  const query=$('q').value.trim().toLowerCase();
  const keys=['*',...new Set(data.drives.map(d=>d.id))];
  if(!keys.includes(filter))filter='*';
  $('filters').innerHTML=keys.map(d=>'<button data-which="'+esc(d)+'" aria-pressed="'+(filter===d)+'" class="'+(filter===d?'selected':'')+'">'+esc(d==='*'?'Все':label(d))+'</button>').join('');
+ placePill();
  const rows=data.games.map((x,i)=>[x,i]).filter(([g])=>(filter==='*'||filter===g.drive)&&[g.name,g.home,g.path].join(' ').toLowerCase().includes(query));
  $('count').textContent=rows.length;
  const columns='<div class="grid labels"><span>Игра</span><span>Размер</span><span>Где файлы</span><span>Действие</span></div>';
@@ -1429,6 +2137,7 @@ function draw(){
   const cell=g.size!=null?fmt(g.size):g.error?'—':'<button class="bare" data-size="'+i+'" title="Подсчитать размер">'+(g.measuring?'Подсчёт…':'Размер')+'</button>';
   return '<div class="grid row"><div class="game">'+art(g)+'<button class="gameText" data-info="'+i+'" title="'+esc(g.home)+'"><span class="name">'+esc(g.name)+'</span><span class="path">'+icon(g.link?'link':'folder',14)+'<span>'+esc(g.home)+'</span></span></button></div><span class="size" id="size'+i+'">'+cell+'</span><span class="where"><span class="tag '+(g.error?'fail':role(g.drive)==='HDD'?'hdd':'')+'">'+esc(where)+'</span></span><button class="glassbtn move '+(bad?'':toSSD?'up':'down')+'" data-move="'+i+'" aria-label="'+esc(text+' · '+g.name)+'" '+(active()||pending||data.pending?'disabled':'')+'><span>'+esc(text)+'</span>'+icon(bad?'right':toSSD?'up':'down')+'</button></div>'
  }).join('')+(rows.length?'':'<div class="empty"><strong>'+(data.games.length?'Ничего не найдено':'Здесь появятся твои игры')+'</strong>'+(data.games.length?'Измени запрос или фильтр.':'Добавь папку с играми или укажи диски в настройках.')+'</div>');
+ dressButtons($('library'));
  light.redraw()
 }
 function hold(flag){
@@ -1456,7 +2165,7 @@ function apply(model){
  if(model.pending){
   notice('Остался журнал незавершённого переноса. Проверь пути, прежде чем начинать новый.');
   $('notice').insertAdjacentHTML('beforeend',' '+action('Открыть журнал','id="review"'));
-  $('review').onclick=review
+  dressButtons($('notice'));$('review').onclick=review
  }
  if(LIVE&&!model.pending)setTimeout(async()=>{
   for(const g of data.games){
@@ -1474,27 +2183,27 @@ async function refresh(){
    if(current.id&&!current.done){showJob(current);watch();return}
    const r=await call('scan');apply(r);if(current.id&&current.done&&!$('progress').hidden)showJob(current)
   }else{
-   $('progress').hidden=true;lastTask=null;filter='*';$('q').value='';apply(demoModel())
+   $('progress').hidden=true;lastTask=null;filter='*';$('q').value='';light.clearDemo();apply(demoModel())
   }
  }catch(e){complain(e)}
  finally{hold(false)}
 }
-function close(){
+function dismiss(){
  if(closing)closing();closing=null;seq++;$('dlg').close()
 }
 function modal(title,html){
- seq++;$('title').textContent=title;$('details').innerHTML=html;
+ seq++;$('title').textContent=title;$('details').innerHTML=html;dressButtons($('details'));
  $('buttons').textContent='';setError('');
  if(!$('dlg').open)$('dlg').showModal();$('dlg').scrollTop=0;light.redraw();return seq
 }
 function btn(name,fn,cl=''){
  const e=document.createElement('button');e.textContent=name;e.className='glassbtn '+cl;
- e.onclick=async()=>{try{await fn()}catch(err){complain(err)}};$('buttons').appendChild(e);return e
+ e.onclick=async()=>{try{await fn()}catch(err){complain(err)}};$('buttons').appendChild(e);glassButton(e);return e
 }
 function info(g){
  modal('Расположение игры',card(g)+'<div class="box">'+pair('Тип',g.kind)+pair('Путь для ярлыков',g.home)+(g.aliases||[]).map(x=>pair('Ещё одна ссылка',x)).join('')+pair('Где лежат файлы',g.path)+pair('Размер',fmt(g.size))+'</div><p>'+(g.link?'Значок цепочки показывает ссылку на папку игры.':'Игра находится по исходному пути.')+'</p>');
  setError(g.error||g.blocked||g.reason||'');
- btn('Закрыть',close);
+ btn('Закрыть',dismiss);
  if(!g.error&&!g.blocked&&!active()&&!data.pending)btn('На '+label(g.target),()=>prepare(g),'primary')
 }
 function review(){
@@ -1502,15 +2211,15 @@ function review(){
  modal('Проверь незавершённый перенос','<p>'+esc(j.name+' · '+j.date)+'<br>'+esc(j.step)+'</p><div class="box">'+
   [['home','Исходный путь'],['src','Прежние файлы'],['dest','Назначение'],['old','Старая копия'],['link','Временная ссылка'],['stage','Временная копия']].filter(([k],i,a)=>a.findIndex(([other])=>j[k]===j[other])===i)
   .map(([k,t])=>pair(t+(j.present.includes(k)?' · есть':' · отсутствует'),j[k])).join('')+'</div><p>Проверь папки в Проводнике. Сохрани обе копии, пока не убедишься, что все файлы доступны по исходному пути. Архивация только убирает предупреждение.</p><label class="check"><input type="checkbox" id="checked">Я проверил папки и восстановил рабочий путь.</label>');
- btn('Назад',close);
- const ack=btn('В архив',async()=>{const r=await call('ack',{id:j.id,checked:$('checked').checked});close();$('progress').hidden=true;apply(r)},'primary');
+ btn('Назад',dismiss);
+ const ack=btn('В архив',async()=>{const r=await call('ack',{id:j.id,checked:$('checked').checked});dismiss();$('progress').hidden=true;apply(r)},'primary');
  ack.disabled=true;$('checked').onchange=e=>ack.disabled=!e.target.checked
 }
 async function prepare(g){
  if(g.error||g.blocked)return info(g);
  const back=g.link;
  const id=modal((back?'Вернуть на ':'Перенести на ')+label(g.target)+'?',card(g)+'<p>Проверяем состав папки и свободное место…</p>');
- btn('Отмена',close);
+ btn('Отмена',dismiss);
  try{
   const p=LIVE?await call('prepare',{key:g.key}):{size:g.size,dest:g.dest,source:g.path,free:data.drives.find(d=>d.id===g.target).free,reserve:256*1048576};
   if(id!==seq)return;
@@ -1527,8 +2236,8 @@ async function prepare(g){
    try{
     if(LIVE){
      const result=await call('start',{key:g.key,ticket:p.ticket,agreed:$('agree').checked});
-     close();showJob(result);watch()
-    }else{close();simulate(g)}
+     dismiss();showJob(result);watch()
+    }else{dismiss();simulate(g)}
     $('progress').scrollIntoView({block:'nearest',behavior:'smooth'})
    }finally{hold(false)}
   },'primary');
@@ -1543,6 +2252,7 @@ function showJob(j){
  const bar=$('progress');bar.hidden=false;
  if(first||!$('stage')){
   bar.innerHTML='<div class="spread"><div class="progress-title"><strong id="stage"></strong><div id="phase" class="small"></div></div><button class="glassbtn" id="cancel"></button></div><div id="rail" class="track"><div class="used" id="fill"></div></div><div id="meta" class="small"></div>';
+  glassButton($('cancel'));
   $('cancel').onclick=async()=>{
    try{
     if(lastTask.done){bar.hidden=true;light.redraw();return}
@@ -1555,7 +2265,7 @@ function showJob(j){
  $('stage').textContent=j.name;
  $('phase').textContent=j.phase+(j.done?'':' · '+Math.floor(j.percent)+' %');
  $('phase').className='small'+(j.done?(j.ok?' good':' warning'):'');
- $('cancel').textContent=j.done?'Готово':'Отменить';$('cancel').disabled=!j.done&&!j.cancel;
+ $('cancel').querySelector('.button-face').textContent=j.done?'Готово':'Отменить';$('cancel').disabled=!j.done&&!j.cancel;
  $('rail').hidden=!!j.done;
  $('rail').className='track'+(j.percent<4?' busy':'');
  $('fill').style.width=(j.percent<4?100:j.percent)+'%';
@@ -1592,20 +2302,28 @@ function simulate(g){
 function options(){
  if(!cfg())return;
  const c=JSON.parse(JSON.stringify(cfg()));
+ if(!Number.isFinite(c.bend))c.bend=100;
+ const slider=(id,label,min,max)=>'<div class="tuning"><input type="range" id="'+id+'" min="'+min+'" max="'+max+'" aria-label="'+label+'" value="'+c[id]+'"><output id="out-'+id+'" for="'+id+'">'+c[id]+'%</output></div>';
  const build=()=>{
   const edit=k=>action('Выбрать','data-pick="'+k+'" '+(LIVE?'':'disabled'));
   const check=(id,title,val,off=false)=>'<label class="check"><input type="checkbox" id="'+id+'" '+(val?'checked ':'')+(off?'disabled':'')+'><span>'+esc(title)+'</span></label>';
-  modal('Настройки','<p>Укажи библиотеки на SSD и HDD. Названия дисков в списке соответствуют этому выбору.</p>'+
+  modal('Настройки','<div class="box">'+(LIVE?check('wall','Использовать обои Windows',c.wall):'')
+     +pair('Liquid Glass · '+light.renderer(),'Преломление',slider('bend','Преломление',0,160))
+     +pair('Оформление','Затемнение',slider('shade','Затемнение',15,80))+'</div>'+
+    '<p>Укажи библиотеки на SSD и HDD. Названия дисков в списке соответствуют этому выбору.</p>'+
     '<div class="box">'+pair('SSD · активные игры',c.ssd,edit('ssd'))+pair('HDD · хранение',c.hdd,edit('hdd'))+
     c.extra.map((x,i)=>pair('Дополнительная библиотека',x,'<button class="bare" aria-label="Убрать из списка" data-drop="'+i+'">'+icon('close',18)+'</button>')).join('')+
     '<div class="pair">'+action('Добавить папку','data-pick="extra" '+(LIVE?'':'disabled'))+'</div></div>'+
     '<div class="box">'+pair('Robocopy','Потоки копирования','<select id="threads" aria-label="Потоки копирования">'+[1,2,4,8,16].map(x=>'<option '+(x===c.threads?'selected':'')+'>'+x+'</option>').join('')+'</select>')+
     check('full','Сверять содержимое файлов по SHA-256',c.full)+'<p class="small">Полная проверка перечитывает обе копии. Быстрая сверяет структуру, размеры и время изменения и может пропустить повреждение данных.</p></div>'+
-    '<div class="box">'+check('wall','Использовать обои Windows',c.wall,!LIVE)+pair('Оформление','Затемнение','<input type="range" id="shade" min="15" max="80" aria-label="Затемнение" value="'+c.shade+'">')+'</div>'+
     (!LIVE?'<p>Это демо. Настройки сохраняются до сброса.</p>':'<p class="small">Если обои недоступны, используется встроенный фон. Очистка списка библиотек не удаляет файлы.</p>'));
-  closing=()=>light.adjust(cfg().shade);
-  $('shade').oninput=e=>{c.shade=Number(e.target.value);light.adjust(c.shade)};
-  $('wall').onchange=e=>c.wall=e.target.checked;
+  closing=()=>light.adjust(cfg().shade,cfg().bend);
+  for(const id of ['shade','bend'])$(id).oninput=e=>{
+   c[id]=Number(e.target.value);
+   $('out-'+id).textContent=c[id]+'%';
+   light.adjust(c.shade,c.bend)
+  };
+  if(LIVE)$('wall').onchange=e=>c.wall=e.target.checked;
   $('full').onchange=e=>c.full=e.target.checked;
   $('threads').onchange=e=>c.threads=Number(e.target.value);
   document.querySelectorAll('[data-pick]').forEach(b=>b.onclick=async()=>{
@@ -1622,24 +2340,39 @@ function options(){
    test.innerHTML=pair('Проверка на временных файлах','2 МБ в профиле · без доступа к играм',action('Тест переноса','id="test"'))+'<div class="pair"><div class="small" id="testlog">Запусти перед первым переносом.</div></div>';
    $('details').append(test);
    const button=$('test'),log=$('testlog');
-   $('details').insertBefore(test,$('details').querySelector('.box'));
+   dressButtons(test);$('details').insertBefore(test,$('details').querySelector('.box'));
    button.onclick=async()=>{
     button.disabled=true;log.textContent='Проверяю Robocopy и Junction…';
     try{log.textContent=(await call('selftest',{test:true})).message;log.className='good small'}
     catch(e){log.textContent=e.message;log.className='warning small'}
     finally{button.disabled=false}
    };
-   btn('Выйти',async()=>{await call('close');close();document.querySelector('main').textContent='GameShift завершил работу. Вкладку можно закрыть.'},'bare')
+   btn('Выйти',async()=>{await call('close');dismiss();document.querySelector('main').textContent='GameShift завершил работу. Вкладку можно закрыть.'},'bare')
   }
-  btn('Отмена',close);
+  btn('Отмена',dismiss);
   btn('Сохранить',async()=>{
-   const x=LIVE?await call('save',c):{...data,cfg:c};close();apply(x);toast('Настройки сохранены')
+   const x=LIVE?await call('save',c):{...data,cfg:c};dismiss();apply(x);toast('Настройки сохранены')
   },'primary')
  };
  build()
 }
+if(!LIVE){
+ const picker=document.createElement('input');
+ picker.type='file';picker.accept='image/png,image/jpeg,image/webp,image/bmp';
+ $('demoWall').hidden=false;
+ $('demoWall').onclick=()=>picker.click();
+ picker.onchange=async()=>{
+  const file=picker.files[0];picker.value='';
+  if(!file)return;
+  try{await light.demoImage(file)}
+  catch(e){toast('Выбери изображение JPG, PNG, BMP или WebP до 36 МБ.')}
+ };
+ $('refresh').title='Сбросить демо';
+ $('refresh').setAttribute('aria-label','Сбросить демо')
+}
 $('demo').hidden=LIVE;$('settings').innerHTML=icon('gear',19);
 $('refresh').innerHTML=icon(LIVE?'sync':'reset',17)+'<span class="hideMobile">'+(LIVE?'Обновить':'Сбросить')+'</span>';
+dressButtons(document.querySelector('header'));
 $('lens').innerHTML=icon('search',17);$('x').innerHTML=icon('close',21);
 $('add').innerHTML=withIcon(LIVE?'plus':'gear',LIVE?'Добавить папку':'Настройки демо');
 $('legend').innerHTML=withIcon('link',LIVE?'Значок цепочки отмечает ссылку. Нажми на игру, чтобы увидеть оба пути.':'Демо с вымышленными данными. Файлы не изменяются.');
@@ -1659,8 +2392,34 @@ $('add').onclick=async()=>{
   if(p.path){const c=cfg();apply(await call('save',{...c,extra:[...c.extra,p.path]}))}
  }catch(e){complain(e)}finally{hold(false)}
 };
-$('x').onclick=close;
-$('dlg').oncancel=e=>{e.preventDefault();close()};
+$('x').onclick=dismiss;
+$('dlg').oncancel=e=>{e.preventDefault();dismiss()};
+
+function setupFrame(){
+ if(!NATIVE)return;
+ const header=document.querySelector('header');
+ const pin=()=>header.classList.toggle('pinned',$('scroll').scrollTop>3);
+ pin();$('scroll').addEventListener('scroll',pin,{passive:true});
+ let sending=false;
+ async function command(action){
+  if(sending)return;
+  sending=true;
+  try{
+   if(action==='close'){
+    if(active()||pending){toast('Сначала дождись завершения операции или отмени перенос.');return}
+    await call('close');
+    return
+   }
+   const result=await call('window',{action});
+   frameIcon(result.maximized)
+  }catch(e){toast(e.message)}finally{sending=false}
+ }
+ $('winMin').onclick=()=>command('minimize');
+ $('winMax').onclick=()=>command('toggle');
+ $('winClose').onclick=()=>command('close');
+ $('grab').ondblclick=e=>{if(e.button===0){e.preventDefault();command('toggle')}};
+}
+setupFrame();
 window.addEventListener('beforeunload',e=>{if(active()&&LIVE){e.preventDefault();e.returnValue=''}});
 refresh();
 

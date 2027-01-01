@@ -25,7 +25,7 @@ WIN = os.name == 'nt'
 MIB = 1024**2
 STATE = Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'GameShiftGlass'
 DEFAULTS = {'ssd': r'C:\Games', 'hdd': r'D:\Games', 'extra': [r'D:\NY_games'],
-            'threads': 2, 'full': True, 'wall': True, 'shade': 42, 'bend': 100}
+            'threads': 2, 'full': True, 'wall': True, 'shade': 42, 'bend': 100, 'depth': 100, 'glint': 100, 'angle': 48}
 JUNCTION = 0xA0000003
 SYMLINK = 0xA000000C
 PREFIX = '.gameshift-'
@@ -215,9 +215,9 @@ def quick_size(path, paused):
     """Фоновая оценка для списка. Перед переносом создаётся строгий снимок заново."""
     plain(path)
     folders=[path]
-    amount=count=0
+    amount=count=dirs=0
     while folders:
-        here=folders.pop()
+        here=folders.pop();dirs+=1
         require(not paused(), 'Подсчёт приостановлен.')
         require(not reparse(os.lstat(here)), 'Обнаружена вложенная ссылка.')
         with os.scandir(here) as entries:
@@ -229,7 +229,7 @@ def quick_size(path, paused):
                 elif stat.S_ISREG(st.st_mode):
                     count+=1
                     amount+=st.st_size
-    return dict(size=amount,count=count)
+    return dict(size=amount,count=count,reserve=max(256*MIB,4096*(count+dirs)))
 
 
 def inventory(path, stop=lambda: None, allow_empty=False):
@@ -423,17 +423,26 @@ def plans_for(cfg):
 def plan(row, cfg, roots, testing=False):
     require(not row['error'], row['error'])
     src, home = Path(row['path']), Path(row['home'])
-    returning = row['link']
+    linked=row['link']
+    returning=linked
     require(in_roots(src,roots) and in_roots(home,roots), 'Папка вне библиотек.')
     require(not src.name.lower().startswith(PREFIX), 'Служебное имя.')
-    if returning:
+    if 'targetRoot' in row:
+        root=Path(row['targetRoot'])
+        require(root in roots,'Целевая папка вне библиотек.')
+        if linked and norm(root)==norm(home.parent):
+            dest=home
+        else:
+            dest=root/src.name
+            returning=False
+    elif returning:
         dest=home
     else:
         dest=Path(cfg['hdd'] if norm(src.parent)==norm(cfg['ssd']) or
                   (not testing and src.drive.casefold()==Path(cfg['ssd']).drive.casefold())
                   else cfg['ssd']) / src.name
     require(not related(src,dest), 'Пути совпадают или вложены.')
-    for x in (dest,src):
+    for x in (dest,src,home):
         require(not any(related(x,r) and norm(x.parent)!=norm(r) for r in roots),
                 'Папки библиотек пересекаются.')
         require(not any(part.lower().startswith(PREFIX) for part in x.parts),'Служебное имя.')
@@ -445,9 +454,10 @@ def plan(row, cfg, roots, testing=False):
     safe_root(dest.parent, missing=True)
     require(key(plain(src))==row['realID'] and key(os.lstat(home))==row['ident'],
             'Папка изменилась. Обнови список.')
-    if returning:
+    if linked:
+        safe_root(home.parent)
         check_link(home,src)
-    else:
+    if not returning:
         require(not exists(dest), 'Папка назначения уже существует. Объединение отключено: '+str(dest))
     return src,home,dest,returning
 
@@ -460,8 +470,8 @@ class Transfer:
         self.ticket=secrets.token_hex(10)
         self.journal=state/'pending.json'
         self.cancelled=threading.Event()
-        self.status=dict(id=self.ticket,name=row['name'],phase='Подготовка',percent=0,done=False,
-                         cancel=True,detail='',rate=0,seconds=None,ok=False,bytes=0)
+        self.status=dict(id=self.ticket,name=title_for(row['name']),phase='Подготовка',percent=0,done=False,
+                         source=Path(row['path']).drive.upper(),target=Path(row.get('targetRoot','')).drive.upper(),cancel=True,detail='',rate=0,seconds=None,ok=False,bytes=0)
         self.lock=threading.RLock()
         self.started=time.monotonic()
         self.info={}
@@ -491,7 +501,7 @@ class Transfer:
     def run(self):
         try:
             self.transfer()
-            self.report(totalSecs=round(time.monotonic()-self.started,1),ok=True,phase='Игра возвращена' if self.row['link'] else 'Игра перенесена',
+            self.report(totalSecs=round(time.monotonic()-self.started,1),ok=True,phase='Игра возвращена' if self.info['back'] else 'Игра перенесена',
                         detail=self.info['dest'],percent=100)
         except Exception as exc:
             self.report(phase='Отменено' if isinstance(exc,Cancelled) else 'Требуется проверка',
@@ -519,11 +529,13 @@ class Transfer:
         stage=dest.parent/(token+'.part')
         old=src.parent/(token+'.old')
         oldlink=home.parent/(token+'.link')
-        for p in (stage,old,oldlink):
+        redirect=self.row['link'] and not back
+        newlink=home.parent/(token+'.new')
+        for p in (stage,old,oldlink,newlink):
             require(not exists(p), 'Временное имя занято.')
         self.info=dict(id=self.ticket,name=self.row['name'],src=str(src),home=str(home),
                        dest=str(dest),stage=str(stage),old=str(old),link=str(oldlink),
-                       back=back,original=list(self.row['ident']),date=time.strftime('%Y-%m-%d %H:%M'))
+                       back=back,redirect=redirect,newlink=str(newlink),original=list(self.row['ident']),date=time.strftime('%Y-%m-%d %H:%M'))
         self.save('Копирование')
         created=None
         committed=False
@@ -577,7 +589,18 @@ class Transfer:
                 self.report(phase='Переключение пути',detail='Не закрывай программу',cancel=False,percent=96,
                             verifySecs=round(time.monotonic()-copied,2))
             self.save('Переключение пути')
-            if back:
+            if redirect:
+                move_name(stage,dest)
+                public=True
+                make_link(newlink,dest)
+                made_link=True
+                check_link(newlink,dest)
+                check_link(home,src)
+                move_name(home,oldlink)
+                moved_home=True
+                move_name(newlink,home)
+                check_link(home,dest)
+            elif back:
                 check_link(home,src)
                 move_name(home,oldlink)
                 moved_home=True
@@ -597,7 +620,9 @@ class Transfer:
             committed=True
             self.save('Путь переключён. Проверка перед очисткой')
             require(inventory(dest)==stage_tree, 'Новая папка изменилась. Старая копия сохранена.')
-            if back:
+            if back or redirect:
+                if redirect:
+                    check_link(home,dest)
                 remove_link(oldlink,src)
                 require(key(plain(src))==tree[0]['.'],'Исходный каталог изменился.')
                 move_name(src,old)
@@ -605,6 +630,9 @@ class Transfer:
                 check_link(home,dest)
             self.report(phase='Освобождение места',percent=98,detail='Удаление проверенного оригинала')
             self.save('Очистка старой копии')
+            require(key(plain(dest))==created,'Целевая папка изменилась. Старая копия сохранена.')
+            if not back:
+                check_link(home,dest)
             guarded_cleanup(old,tree)
             self.journal.unlink()
         except BaseException as exc:
@@ -612,7 +640,14 @@ class Transfer:
                 raise Problem('Новый путь уже подключён. Проверь остатки старой копии в журнале. '+describe(exc)) from exc
             try:
                 if moved_home:
-                    if back:
+                    if redirect:
+                        if exists(home):
+                            check_link(home,dest)
+                            move_name(home,newlink)
+                        check_link(oldlink,src)
+                        move_name(oldlink,home)
+                        check_link(home,src)
+                    elif back:
                         if public:
                             require(key(plain(home))==created, 'Нельзя безопасно вернуть папку.')
                             move_name(home,stage)
@@ -625,14 +660,14 @@ class Transfer:
                             move_name(home,oldlink)
                         require(key(plain(old))==tree[0]['.'],'Изменилась резервная папка.')
                         move_name(old,home)
-                if made_link and exists(oldlink):
-                    remove_link(oldlink,dest)
+                if made_link and exists(newlink if redirect else oldlink):
+                    remove_link(newlink if redirect else oldlink,dest)
                 if public:
                     require(key(plain(dest))==created,'Путь копии изменён.')
                     move_name(dest,stage)
                 if created is not None and exists(stage):
                     require(key(plain(src))==tree[0]['.'],'Исходный каталог недоступен. Копия сохранена.')
-                    if back:
+                    if back or redirect:
                         check_link(home,src)
                     require(key(plain(stage))==created,'Неизвестный каталог.')
                     partial=inventory(stage,allow_empty=True)
@@ -645,6 +680,176 @@ class Transfer:
             except Exception as rollback:
                 raise Problem(describe(exc)+' Откат не завершён: '+describe(rollback)) from exc
             raise
+
+
+def reserve_for(tree):
+    return max(256*MIB,4096*(len(tree[0])+len(tree[1])))
+
+
+def pick_target(row,cfg,target=None):
+    """Only configured roots are eligible. Preserve the original home on a return."""
+    roots=plans_for(cfg)
+    src,home=Path(row['path']),Path(row['home'])
+    ssd=Path(cfg['ssd']).drive.upper()
+    choices={}
+    for root in roots:
+        drive=root.drive.upper()
+        if (drive==ssd)!=(src.drive.upper()==ssd):
+            choices.setdefault(drive,root)
+    if row['link'] and home.drive.upper() in choices:
+        choices[home.drive.upper()]=home.parent
+    if target is None:
+        target=home.drive.upper() if row['link'] and home.drive.upper() in choices else (
+            Path(cfg['hdd']).drive.upper() if src.drive.upper()==ssd else ssd)
+    require(target in choices,'Выбери другую подключённую библиотеку.')
+    return dict(row,targetRoot=str(choices[target]))
+
+
+def check_capacity(moves,free):
+    """Simulate operations in order. Don't spend the space of the incoming HDD game early."""
+    balance=dict(free)
+    for source,target,size,reserve in moves:
+        require(size>0 and source!=target and target in balance and source in balance,'Проверь диски и размеры игр.')
+        deficit=size+reserve-balance[target]
+        require(deficit<=0, 'На '+target+' не хватает %.2f ГБ с запасом. Выбери другой диск или освободи место.'%(deficit/1024**3))
+        balance[target]-=size
+        balance[source]+=size
+    return balance
+
+
+def inspect_queue(tasks,cfg,testing=False,stop=lambda:None,verify=False):
+    roots=plans_for(cfg)
+    moves=[];free={};steps=[];occupied=set();identities=set()
+    for row,tree in tasks:
+        stop()
+        src,home,dest,back=plan(row,cfg,roots,testing)
+        paths={norm(src),norm(dest),norm(home)}
+        require(not paths.intersection(occupied) and row['realID'] not in identities,
+                'В плане повторяется игра или совпадают папки назначения. Измени выбор.')
+        occupied.update(paths);identities.add(row['realID'])
+        if verify:
+            require(inventory(src,stop)==tree,'Изменились файлы «'+row['name']+'». Составь план заново.')
+        drives=[]
+        for p in (src,dest):
+            drive=str(p.parent) if testing else p.drive.upper()
+            drives.append(drive)
+            if drive not in free:
+                free[drive]=shutil.disk_usage(p.parent if testing else p.anchor).free
+        size=total(tree)
+        moves.append((*drives,size,reserve_for(tree)))
+        steps.append(dict(name=row['name'],source=str(src),dest=str(dest),home=str(home),
+                          size=size,drive=drives[0],target=drives[1],back=back))
+    after=check_capacity(moves,free)
+    return dict(steps=steps,after=after,free=free)
+
+
+class MoveQueue:
+    """One verified transfer per journal. Stop on the first failure, never undo completed games."""
+    def __init__(self,tasks,cfg,state,copy=robocopy,testing=False):
+        self.tasks=tasks
+        self.cfg=dict(cfg)
+        self.state=state
+        self.copy=copy
+        self.testing=testing
+        self.ticket=secrets.token_hex(12)
+        self.lock=threading.RLock()
+        self.current=None
+        self.finished=[]
+        self.spaces={}
+        self.stopped=False
+        self.started=time.monotonic()
+        self.result=None
+
+    def snapshot(self):
+        with self.lock:
+            if self.result:
+                return dict(self.result)
+            n=len(self.tasks);i=len(self.finished)
+            item=self.current.snapshot() if self.current else dict(phase='Перепроверка очереди',percent=0,detail='',cancel=True)
+            pct=(i+item['percent']/100)*100/n
+            return dict(item,id=self.ticket,name=title_for(self.tasks[min(i,n-1)][0]['name']),done=False,
+                        index=min(i+1,n),length=n,percent=round(pct,1),completed=list(self.finished),spaces=dict(self.spaces),
+                        cancel=not self.stopped and (item['cancel'] or i<n-1),ok=False)
+
+    def cancel(self):
+        with self.lock:
+            require(not self.result and self.snapshot()['cancel'],'Завершается последняя операция.')
+            self.stopped=True
+            if self.current:
+                with contextlib.suppress(Problem):
+                    self.current.cancel()
+
+    def stop(self):
+        if self.stopped:
+            raise Cancelled('Оставшиеся переносы отменены.')
+
+    def run(self):
+        ok=False;phase='Очередь остановлена';message=''
+        try:
+            inspect_queue(self.tasks,self.cfg,self.testing,self.stop,True)
+            for row,tree in self.tasks:
+                with self.lock:
+                    self.stop()
+                    job=Transfer(row,self.cfg,self.state,self.copy,self.testing)
+                    job.expected=tree
+                    self.current=job
+                job.run()
+                status=job.snapshot()
+                if not status['ok']:
+                    if status['phase']=='Отменено':
+                        raise Cancelled(status['detail'])
+                    raise Problem(row['name']+' · '+status['detail'])
+                with self.lock:
+                    self.finished.append(dict(name=title_for(row['name']),home=row['home'],dest=job.info['dest']))
+                    for path in (Path(row['path']),Path(job.info['dest'])):
+                        if not self.testing:
+                            with contextlib.suppress(OSError):
+                                self.spaces[path.drive.upper()]=shutil.disk_usage(path.anchor).free
+                    self.current=None
+            ok=True;phase='Все игры перенесены'
+        except Exception as exc:
+            if isinstance(exc,Cancelled):
+                phase='Очередь отменена'
+            message=describe(exc)
+        finally:
+            with self.lock:
+                n=len(self.tasks);i=len(self.finished)
+                detail=('Завершено %d из %d. '%(i,n))+message
+                if i:
+                    detail+='\n'+'\n'.join('✓ '+x['dest'] for x in self.finished)
+                self.result=dict(id=self.ticket,name=title_for(self.tasks[-1][0]['name']),phase=phase,detail=detail,
+                    percent=round(i*100/n,1),length=n,index=min(n,i+1),completed=list(self.finished),spaces=dict(self.spaces),
+                    ok=ok,done=True,cancel=False,totalSecs=round(time.monotonic()-self.started,1))
+
+
+def reserve_queue(app,body):
+    request=body.get('moves')
+    with LOCK:
+        require(WIN and not app.closed and not active(app) and not read_pending(app.state),'Проверь текущую операцию.')
+        require(isinstance(request,list) and 2<=len(request)<=len(app.rows),'Нужны игры с SSD и одна игра для установки.')
+        cfg=app.cfg
+        ssd=Path(cfg['ssd']).drive.upper()
+        chosen=[];seen=set()
+        for i,entry in enumerate(request):
+            k=entry['key'];dest=entry['target']
+            require(isinstance(dest,str) and k in app.rows and k not in seen,'Обнови список игр.')
+            seen.add(k)
+            row=app.rows[k]
+            require((i==len(request)-1)==(dest==ssd),'Последняя игра должна переноситься на SSD.')
+            chosen.append((k,row,pick_target(row,cfg,dest)))
+    tasks=[]
+    with app.busy:
+        for _,_,row in chosen:
+            src,_,_,_=plan(row,cfg,plans_for(cfg))
+            tasks.append((row,inventory(src)))
+        result=inspect_queue(tasks,cfg)
+    with LOCK:
+        require(not active(app) and not app.closed and cfg is app.cfg and
+                all(app.rows.get(k) is old for k,old,_ in chosen),'Обнови список игр.')
+        token=secrets.token_hex(16)
+        app.plans.clear()
+        app.plans[token]=(None,time.monotonic(),tasks)
+        return dict(result,ticket=token)
 
 
 def wallpaper():
@@ -677,6 +882,194 @@ def wallpaper():
             pass
     return None
 
+
+
+# Covers are cached by stable shortcut path. No network traffic during scanning.
+import base64
+import re
+import zlib
+import functools
+
+def title_for(name):
+    value=re.sub(r'(?i)[ ._-]+(?:InsaneRamZes|RUNE|CODEX|FitGirl|DODI|GOG|repack|portable)(?:[ -].*)?$','',name)
+    value=re.sub(r'(?i)[ ._-]+(?:build|v)\s*\d+(?:\.\d+)*$', '',value)
+    return re.sub(r'[._]+',' ',value).strip() or name
+
+
+def cover_key(row):
+    return hashlib.sha256(norm(row['home']).encode('utf-8')).hexdigest()
+
+
+def picture_type(raw):
+    for sig,mime in [(b'\xff\xd8\xff','jpeg'),(b'\x89PNG\r\n\x1a\n','png'),(b'RIFF','webp')]:
+        if raw.startswith(sig) and (mime!='webp' or raw[8:12]==b'WEBP'):
+            return 'image/'+mime
+    raise Problem('Неизвестный формат обложки.')
+
+
+def cover_file(app,row):
+    return app.state/'covers'/(cover_key(row)+'.img')
+
+
+def put_cover(file,raw):
+    require(0<len(raw)<=6*MIB,'Слишком большая обложка.')
+    picture_type(raw)
+    file.parent.mkdir(parents=True,exist_ok=True)
+    tmp=file.with_suffix('.'+secrets.token_hex(10))
+    try:
+        tmp.write_bytes(raw)
+        os.replace(tmp,file)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+@functools.lru_cache(maxsize=1)
+def steam_index():
+    index={}
+    if not WIN:return index
+    import winreg
+    with contextlib.suppress(OSError):
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,r'Software\Valve\Steam') as reg:
+            root=Path(winreg.QueryValueEx(reg,'SteamPath')[0])
+        plain(root)
+        libraries=[root]
+        locations=root/'steamapps'/'libraryfolders.vdf'
+        if locations.is_file():
+            for match in re.findall(r'"path"\s*"([^"]+)"',locations.read_text(encoding='utf-8',errors='ignore')):
+                p=Path(match.replace('\\\\','\\'))
+                if len(p.drive)==2 and p not in libraries:libraries.append(p)
+        cache=root/'appcache'/'librarycache'
+        plain(cache)
+        for lib in libraries:
+            with contextlib.suppress(OSError,Problem):
+                plain(lib/'steamapps')
+                for file in (lib/'steamapps').glob('appmanifest_*.acf'):
+                    with contextlib.suppress(OSError):
+                        if reparse(file.lstat()) or file.stat().st_size>2*MIB:continue
+                        values=dict(re.findall(r'"(appid|name|installdir)"\s*"([^"]+)"',file.read_text(encoding='utf-8',errors='ignore')))
+                        number=values.get('appid','')
+                        if not number.isdigit():continue
+                        for field in ('installdir','name'):
+                            if values.get(field):
+                                index[title_for(values[field]).casefold()]=(cache,number)
+    return index
+
+
+def steam_cover(row):
+    found=steam_index().get(title_for(row['name']).casefold())
+    if not found:return
+    cache,number=found
+    choices=[]
+    with contextlib.suppress(OSError,Problem):
+        folder=cache/number
+        plain(folder)
+        choices.extend(folder/name for name in ('header.jpg','library_hero.jpg','library_600x900.jpg'))
+        for path in folder.glob('*.jpg'):
+            if not reparse(path.lstat()):
+                choices.append(path)
+    choices.extend(cache/(number+'_'+name+'.jpg') for name in ('header','library_hero','library_600x900'))
+    for path in choices:
+        with contextlib.suppress(OSError,Problem):
+            if not reparse(path.lstat()) and path.is_file() and path.stat().st_size<=6*MIB:
+                raw=path.read_bytes()
+                if picture_type(raw):return raw
+
+
+def exe_cover(folder):
+    """Ask the Windows shell for the embedded large icon, without starting the game."""
+    if not WIN:return
+    plain(folder)
+    paths=[]
+    for base in [folder,folder/'bin',folder/'Binaries'/'Win64',folder/'bin'/'x64']:
+        with contextlib.suppress(OSError,Problem):
+            plain(base)
+            for path in base.glob('*.exe'):
+                st=path.lstat()
+                if not reparse(st) and stat.S_ISREG(st.st_mode) and not re.search(
+                    r'(?i)unins|uninst|setup|redist|crash|helper|updat|anti.?cheat',path.stem):
+                    paths.append((st.st_size,path))
+    if not paths:return
+    import ctypes as c
+    from ctypes import wintypes as w
+    shell=c.WinDLL('shell32')
+    user=c.WinDLL('user32')
+    gfx=c.WinDLL('gdi32')
+    ptr=c.c_void_p
+    def fn(dll,name,ret,*args):
+        f=getattr(dll,name);f.restype=ret;f.argtypes=list(args);return f
+    icon=ptr()
+    take=fn(shell,'ExtractIconExW',w.UINT,w.LPCWSTR,c.c_int,c.POINTER(ptr),ptr,w.UINT)
+    if take(str(max(paths)[1]),0,c.byref(icon),None,1)!=1 or not icon.value:return
+    dc=bmp=old=None
+    try:
+        dc=fn(gfx,'CreateCompatibleDC',ptr,ptr)(None)
+        if not dc:return
+        pixels=ptr()
+        width,height=96,58
+        header=struct.pack('<IiiHHIIiiII',40,width,-height,1,32,0,0,0,0,0,0)
+        bmp=fn(gfx,'CreateDIBSection',ptr,ptr,ptr,w.UINT,c.POINTER(ptr),ptr,w.DWORD)(dc,header,0,c.byref(pixels),None,0)
+        if not bmp or not pixels.value:return
+        select=fn(gfx,'SelectObject',ptr,ptr,ptr)
+        old=select(dc,bmp)
+        c.memmove(pixels,bytes([67,43,29,255])*(width*height),width*height*4)
+        if not fn(user,'DrawIconEx',w.BOOL,ptr,c.c_int,c.c_int,ptr,c.c_int,c.c_int,w.UINT,ptr,w.UINT)(dc,28,9,icon,40,40,0,None,3):return
+        gfx.GdiFlush()
+        raw=c.string_at(pixels,4*width*height)
+        def chunk(tag,body):
+            return struct.pack('>I',len(body))+tag+body+struct.pack('>I',zlib.crc32(tag+body))
+        rgb=bytearray()
+        for i in range(0,len(raw),4):
+            if i%(4*width)==0:rgb.append(0)
+            rgb.extend(raw[i:i+3][::-1])
+        return (b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',width,height,8,2,0,0,0))
+                +chunk(b'IDAT',zlib.compress(rgb))+chunk(b'IEND',b''))
+    finally:
+        if old:select(dc,old)
+        if bmp:fn(gfx,'DeleteObject',w.BOOL,ptr)(bmp)
+        if dc:fn(gfx,'DeleteDC',w.BOOL,ptr)(dc)
+        fn(user,'DestroyIcon',w.BOOL,ptr)(icon)
+
+
+def get_art(app,row):
+    dest=cover_file(app,row)
+    if dest.exists():
+        raw=dest.read_bytes()
+        return picture_type(raw),raw
+    if row['error'] or active(app):return
+    with app.busy:
+        if active(app) or key(plain(Path(row['path'])))!=row['realID']:return
+        raw=steam_cover(row) or exe_cover(Path(row['path']))
+        if raw:
+            if not dest.exists():put_cover(dest,raw)
+            return picture_type(raw),raw
+
+
+def online_art(name):
+    import urllib.parse as parse
+    import urllib.request as req
+    token=os.environ.get('STEAMGRIDDB_API_KEY','').strip()
+    require(token,'Задай STEAMGRIDDB_API_KEY в переменных среды Windows и перезапусти GameShift.')
+    class NoRedirect(req.HTTPRedirectHandler):
+        def redirect_request(self,*args,**kwargs):return None
+    opener=req.build_opener(NoRedirect)
+    def fetch(url,api=False):
+        headers={'User-Agent':'GameShift/1.0'}
+        if api:headers['Authorization']='Bearer '+token
+        with opener.open(req.Request(url,headers=headers),timeout=7) as response:
+            value=response.read(6*MIB+1)
+            require(len(value)<=6*MIB,'Слишком большой ответ.')
+            return json.loads(value)['data'] if api else value
+    base='https://www.steamgriddb.com/api/v2/'
+    hits=fetch(base+'search/autocomplete/'+parse.quote(name,safe=''),True)
+    require(hits,'В SteamGridDB ничего не найдено.')
+    game=hits[0]
+    images=fetch(base+'grids/game/'+str(int(game['id']))+'?dimensions=460x215,920x430&types=static&nsfw=false&humor=false',True)
+    for entry in images:
+        url=entry.get('url','')
+        u=parse.urlsplit(url)
+        if u.scheme=='https' and u.netloc in ('cdn.steamgriddb.com','cdn2.steamgriddb.com') and not entry.get('nsfw'):
+            return fetch(url),game['name']
+    raise Problem('Горизонтальная обложка не найдена.')
 
 
 def wall_mode():
@@ -816,7 +1209,7 @@ def active(app):
 def read_pending(state):
     pending=load_json(state/'pending.json',None)
     if pending:
-        pending['present']=[f for f in ('src','dest','old','link','stage','home') if exists(pending[f])]
+        pending['present']=[f for f in ('src','dest','old','link','stage','home','newlink') if pending.get(f) and exists(pending[f])]
     return pending
 
 
@@ -874,20 +1267,48 @@ class App:
             self.rows[token]=r
             g={k:v for k,v in r.items() if k not in ('realID','ident')}
             g['key']=token
+            g['name']=title_for(r['name'])
             g['drive']=Path(r['path']).drive.upper()
+            g['targets']=[]
             if not r['error']:
-                try:
-                    src,home,dest,back=plan(r,cfg,roots)
-                    g['dest']=str(dest)
-                    g['target']=dest.drive.upper()
-                except (OSError,Problem) as ex:
-                    g['blocked']=describe(ex)
+                ssd=Path(cfg['ssd']).drive.upper()
+                reasons=[]
+                for drive in drives:
+                    if (drive==ssd)==(g['drive']==ssd):
+                        continue
+                    try:
+                        option=pick_target(r,cfg,drive)
+                        _,_,dest,back=plan(option,cfg,roots)
+                        g['targets'].append(dict(id=drive,dest=str(dest),back=back))
+                    except (OSError,Problem) as ex:
+                        reasons.append(describe(ex))
+                if g['targets']:
+                    default=next((x for x in g['targets'] if x['back']),g['targets'][0])
+                    g.update(target=default['id'],dest=default['dest'],back=default['back'])
+                else:
+                    g['blocked']=' · '.join(reasons) or 'Нет доступной целевой библиотеки.'
             public.append(g)
         return dict(games=public,drives=list(drives.values()),cfg=cfg,
                     warnings=list(dict.fromkeys(messages)),pending=read_pending(self.state),
                     status=self.job.snapshot() if self.job else None)
 
     def request(self,route,body):
+        if route in ('cover','online','reset-art'):
+            row=self.rows.get(body.get('key'))
+            require(row and not active(self),'Обнови список после переноса.')
+            dest=cover_file(self,row)
+            if route=='reset-art':
+                dest.unlink(missing_ok=True)
+                return {}
+            if route=='online':
+                raw,title=online_art(title_for(row['name']))
+            else:
+                raw=base64.b64decode(body.get('image',''),validate=True)
+                title=title_for(row['name'])
+            put_cover(dest,raw)
+            return {'title':title}
+        if route=='queue':
+            return reserve_queue(self,body)
         if route=='window':
             return native_control(self,body.get('action'))
         if route=='status':
@@ -913,7 +1334,8 @@ class App:
                 src=Path(r['path'])
                 require(key(plain(src))==r['realID'],'Папка изменилась. Обнови список.')
                 if route=='prepare':
-                    src,home,dest,back=plan(r,self.cfg,plans_for(self.cfg))
+                    selected=pick_target(r,self.cfg,body.get('target'))
+                    src,home,dest,back=plan(selected,self.cfg,plans_for(self.cfg))
             with self.busy:
                 if route=='size':
                     return quick_size(src, lambda: active(self))
@@ -928,7 +1350,11 @@ class App:
                     reserve=max(256*MIB,4096*(len(files[0])+len(files[1])))
                     ticket=secrets.token_hex(16)
                     self.plans.clear()
-                    self.plans[ticket]=(r,time.monotonic(),files)
+                    self.plans[ticket]=(selected,time.monotonic(),files)
+                    result['spaces']={}
+                    for root in plans_for(self.cfg):
+                        with contextlib.suppress(OSError):
+                            result['spaces'][root.drive.upper()]=shutil.disk_usage(root.anchor).free
                     result.update(ticket=ticket,free=free,reserve=reserve,dest=str(dest),source=str(src))
             return result
         with LOCK:
@@ -939,6 +1365,9 @@ class App:
                 cfg={k:body[k] for k in DEFAULTS}
                 require(cfg['threads'] in (1,2,4,8,16) and type(cfg['threads']) is int
                         and type(cfg['bend']) is int and 0<=cfg['bend']<=160
+                        and type(cfg['angle']) is int and 0<=cfg['angle']<=55
+                        and type(cfg['depth']) is int and 20<=cfg['depth']<=180
+                        and type(cfg['glint']) is int and 0<=cfg['glint']<=160
                         and type(cfg['shade']) is int and 15<=cfg['shade']<=80
                         and type(cfg['full']) is bool and type(cfg['wall']) is bool,'Ошибка параметров.')
                 require(isinstance(cfg['extra'],list) and len(cfg['extra'])<=25,'Слишком много папок.')
@@ -961,10 +1390,13 @@ class App:
                 require(token in self.plans,'Повтори проверку перед переносом.')
                 row,when,snapshot=self.plans.pop(token)
                 require(time.monotonic()-when<900, 'Подтверждение устарело.')
-                plan(row,self.cfg,plans_for(self.cfg))
                 self.plans.clear()
-                self.job=Transfer(row,self.cfg,self.state)
-                self.job.expected=snapshot
+                if row is None:
+                    self.job=MoveQueue(snapshot,self.cfg,self.state)
+                else:
+                    plan(row,self.cfg,plans_for(self.cfg))
+                    self.job=Transfer(row,self.cfg,self.state)
+                    self.job.expected=snapshot
                 threading.Thread(target=self.job.run,name='GameShift.Transfer',daemon=False).start()
                 return self.job.snapshot()
             if route=='ack':
@@ -1019,6 +1451,13 @@ class Handler(BaseHTTPRequestHandler):
             if self.server.app.ui:
                 page=page.replace('data-shell="web"','data-shell="native"',1)
             return self.send_data('text/html; charset=utf-8',page.encode('utf-8'))
+        if route and route.startswith('art/'):
+            row=self.server.app.rows.get(route[4:])
+            if row:
+                with contextlib.suppress(OSError,Problem,ValueError):
+                    art=get_art(self.server.app,row)
+                    if art:return self.send_data(*art)
+            return self.send_data('image/png',b'')
         if route=='geometry' and self.server.app.ui:
             self.send_response(200)
             self.send_header('Content-Type','text/event-stream; charset=utf-8')
@@ -1052,7 +1491,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_error(403)
         try:
             n=int(self.headers.get('Content-Length','0'))
-            require(0<n<=32768, 'Неверный размер запроса.')
+            require(0<n<=(2*MIB if route=='cover' else 32768), 'Неверный размер запроса.')
             body=json.loads(self.rfile.read(n))
             require(isinstance(body,dict), 'Неверный запрос.')
             payload=dict(data=self.server.app.request(route,body))
@@ -1153,17 +1592,22 @@ def self_test():
         data=os.urandom(2*MIB)
         (game/'files'/'уровень.bin').write_bytes(data)
         (game/'zero').touch()
-        for returning in (False,True):
-            rows,_=list_games([a,b])
+        c=tmp/'HDD2'
+        c.mkdir()
+        cfg['extra']=[str(c)]
+        for returning,target in [(False,b),(True,c),(True,a)]:
+            rows,_=list_games([a,b,c])
             require(len(rows)==1 and rows[0]['link']==returning,'Ошибка обнаружения тестовой игры.')
-            job=Transfer(rows[0],cfg,tmp,testing=True)
+            job=Transfer(dict(rows[0],targetRoot=str(target)),cfg,tmp,testing=True)
             job.run()
             require(job.status['ok'],job.status['detail'])
             require((game/'files'/'уровень.bin').read_bytes()==data and (game/'empty').is_dir(),
                     'Содержимое контрольной папки не совпадает.')
-            require(reparse(os.lstat(game))!=returning,'Ошибка проверки ссылки.')
-        require(not list(b.iterdir()), 'Остатки на втором диске.')
-    return 'OK · Robocopy, SHA-256, создание Junction и возврат тестовой папки.'
+            require(reparse(os.lstat(game))==(target!=a),'Ошибка проверки ссылки.')
+            if target!=a:
+                check_link(game,target/game.name)
+        require(not list(b.iterdir()) and not list(c.iterdir()), 'Остатки в тестовых папках.')
+    return 'OK · Robocopy, SHA-256, создание и переключение Junction, возврат тестовой папки.'
 
 
 def main():
@@ -1359,84 +1803,70 @@ body:after{box-shadow:inset 0 1px 1px #ffffff4d,inset 0 -1px 1px #c5e1ff3d,inset
  transition:transform var(--time) var(--ease)
 }
 .move-slot{justify-self:end}
-.button-shadow{
- position:absolute;z-index:0;inset:-1em;top:-1em;left:-1em;right:-1em;bottom:-1em;
- border-radius:999px;pointer-events:none;overflow:hidden;filter:blur(max(2px,.125em));
- transition:filter var(--time) var(--ease)
-}
-.button-shadow:after{
- content:"";position:absolute;top:1.5em;left:1.125em;box-sizing:border-box;
- width:calc(100% - 2.25em);height:calc(100% - 2.25em);padding:.14em;border-radius:inherit;
- background:linear-gradient(180deg,#00000065,#02061245);
- transition:top var(--time) var(--ease),opacity var(--time) var(--ease)
-}
+/* Silhouette, glints and text are separate. No mask subtraction or half-pixel outlines. */
 .button-wrap .glassbtn{
- --bw:1px;--wash:transparent;
- pointer-events:auto;position:relative;z-index:2;display:inline-flex;justify-content:center;align-items:center;
- color:#f9fbff;font-size:1em;font-weight:550;letter-spacing:-.24px;
- border:0;padding:0;min-height:39px;height:41px;border-radius:999px;overflow:visible;
- background:linear-gradient(-75deg,#ffffff0d,#ffffff30,#ffffff0d),var(--wash);
- box-shadow:inset 0 .125em .125em #00000014,inset 0 -.125em .125em #ffffff80,
-    0 .25em .125em -.125em #0003,inset 0 0 .1em .2em #ffffff29;
- -webkit-backdrop-filter:blur(2px);backdrop-filter:blur(2px);
- transition:transform var(--time) var(--ease),box-shadow var(--time) var(--ease),backdrop-filter var(--time) var(--ease);
- -webkit-tap-highlight-color:transparent
+ --tone:72,143,242;--deep:25,64,132;--ray:171,223,255;
+ position:relative;display:inline-flex;align-items:center;justify-content:center;isolation:isolate;
+ color:#f8fcff;font-weight:600;letter-spacing:-.24px;font-size:1em;line-height:1.2;
+ height:41px;min-height:38px;border:0;border-radius:999px;overflow:visible;
+ padding:0;background:transparent;pointer-events:auto;-webkit-tap-highlight-color:transparent;
+ transition:transform .39s cubic-bezier(.18,1.18,.25,1),opacity .24s
 }
-.button-face{
- position:relative;display:inline-flex;align-items:center;justify-content:center;gap:8px;
- height:100%;width:100%;padding:0 1.32em;border-radius:inherit;pointer-events:none;
- text-shadow:0 .23em .065em #02051342,0 1px 3px #01061966;user-select:none;
- transition:text-shadow var(--time) var(--ease)
+.button-wrap .move{height:39px;min-width:118px}
+.button-wrap .move.tight{height:36px;min-height:36px}
+.glassbtn:before,.glassbtn:after,.button-face:after{
+ content:"";position:absolute;inset:0;left:0;right:0;top:0;bottom:0;
+ pointer-events:none;border-radius:inherit
 }
-.button-face,.driveName{gap:0}
-.button-face svg+span,.button-face span+svg{margin-left:8px}
-.driveName svg{margin-right:8px}
-@media(max-width:700px){.ops .button-face span{margin-left:0}}
-.button-face:after{
- --angle-2:-45deg;
- content:"";position:absolute;inset:1px;top:1px;left:1px;bottom:1px;right:1px;
- border-radius:inherit;pointer-events:none;mix-blend-mode:screen;
- background:linear-gradient(var(--angle-2),#fff0,#ffffff73 40% 50%,#fff0 55%) 0% 50% / 200% 200% no-repeat;
- transition:background-position 500ms var(--ease),--angle-2 500ms var(--ease)
+.glassbtn:before{
+ z-index:-1;
+ background:radial-gradient(ellipse at 75% 124%,rgba(var(--ray),.49),transparent 54%),
+   radial-gradient(ellipse at 18% -16%,rgba(var(--ray),.4),transparent 58%),
+   linear-gradient(147deg,rgba(var(--tone),.58),rgba(var(--deep),.6) 58%,rgba(var(--tone),.46));
+ box-shadow:inset 0 2px 4px rgba(var(--ray),.33),inset 0 -3px 6px rgba(var(--tone),.38),
+     inset 1px 0 3px #ffffff42,inset -1px 0 3px #d4efff38,0 3px 7px #02061742,0 0 9px rgba(var(--tone),.12);
+ filter:blur(.48px);
+ transition:filter .3s,box-shadow .3s,opacity .32s
 }
 .glassbtn:after{
- --angle-1:-75deg;
- content:"";position:absolute;top:calc(-.5 * var(--bw));left:calc(-.5 * var(--bw));
- width:calc(100% + var(--bw));height:calc(100% + var(--bw));box-sizing:border-box;
- padding:var(--bw);border-radius:inherit;pointer-events:none;
- background:conic-gradient(from var(--angle-1),#0307188a,#03071800 5% 40%,#0307188a 50%,#03071800 60% 95%,#0307188a),linear-gradient(#ffffffa8,#ffffff7d);
- box-shadow:inset 0 0 0 .5px #fff6;
- transition:--angle-1 500ms ease
+ z-index:-1;
+ background:radial-gradient(ellipse 42% 5% at 32% 1.6%,#fff9,transparent),
+            radial-gradient(ellipse 37% 7% at 71% 98%,rgba(var(--ray),.78),transparent),
+            radial-gradient(ellipse 4% 37% at 1% 55%,#fff6,transparent),
+            radial-gradient(ellipse 4% 31% at 99% 41%,#fff5,transparent);
+ filter:blur(.82px);opacity:.86;transition:opacity .32s
 }
-.button-shadow:after,.glassbtn:after{
- -webkit-mask:linear-gradient(#fff 0 0) content-box,linear-gradient(#fff 0 0);
- mask:linear-gradient(#fff 0 0) content-box,linear-gradient(#fff 0 0);
- -webkit-mask-composite:xor;mask-composite:exclude
+.button-face{
+ position:relative;display:inline-flex;align-items:center;justify-content:center;isolation:isolate;
+ height:100%;width:100%;padding:0 1.32em;border-radius:inherit;pointer-events:none;
+ text-shadow:0 1px 3px #001c46a8,0 2px 6px #001e464f;user-select:none;transition:text-shadow .28s
 }
-.button-wrap .glassbtn:hover:not(:disabled){
- transform:scale(.975);filter:none;backdrop-filter:blur(.01em);
- box-shadow:inset 0 .125em .125em #0001,inset 0 -.125em .125em #ffffff80,0 .15em .05em -.1em #0004,inset 0 0 .05em .1em #ffffff70
+.button-face:after{
+ z-index:-1;--angle-2:-46deg;
+ background:linear-gradient(var(--angle-2),transparent 28%,#ffffff24 47%,#fff0 64%) 0% 50% / 230% 160% no-repeat;
+ filter:blur(1.7px);transition:background-position .54s var(--ease),--angle-2 .4s var(--ease)
 }
-.glassbtn:hover:not(:disabled) .button-face{text-shadow:.025em .025em .025em #02051463}
-.glassbtn:hover:not(:disabled) .button-face:after{background-position:25% 50%}
-.glassbtn:hover:not(:disabled):after{--angle-1:-125deg}
-.glassbtn:hover:not(:disabled)+.button-shadow{filter:blur(2px)}
-.glassbtn:hover:not(:disabled)+.button-shadow:after{top:1.125em}
-.button-wrap:has(.glassbtn:active:not(:disabled)){transform:rotate3d(1,0,0,25deg)}
-.button-wrap .glassbtn:active:not(:disabled){
- box-shadow:inset 0 .125em .125em #0001,inset 0 -.125em .125em #ffffff80,0 .125em .125em -.125em #0003,inset 0 0 .1em .25em #ffffff2f,0 .225em .05em #0001,0 .25em 0 #ffffffbf,inset 0 .25em .05em #0002
-}
-.glassbtn:active:not(:disabled):after{--angle-1:-75deg}
-.glassbtn:active:not(:disabled) .button-face{text-shadow:.025em .25em .05em #0004}
-.glassbtn:active:not(:disabled) .button-face:after{background-position:50% 15%;--angle-2:-15deg}
-.glassbtn:active:not(:disabled)+.button-shadow:after{top:1.5em;opacity:.75}
-.glassbtn:disabled+.button-shadow{opacity:.3}
+.button-shadow{position:absolute;left:12%;right:12%;top:67%;height:28%;border-radius:100%;
+ z-index:-1;filter:blur(6px);background:#010a2447;pointer-events:none;transition:opacity .35s}
 .button-wrap .square .button-face{padding:0}
-.button-wrap .move{height:39px;min-width:118px}
-.button-wrap .move.up{--wash:#79bcff17}
-.button-wrap .move.down{--wash:#83ffdf18}
-.button-wrap .primary{--wash:#258dff77}
-.button-wrap .danger{--wash:#c74e4266}
+.button-wrap .glassbtn:hover:not(:disabled){filter:none;transform:translateX(var(--pull,0)) scale(.982)}
+.glassbtn:hover:not(:disabled):before{filter:blur(.46px) brightness(1.18) saturate(1.12);
+ box-shadow:inset 0 3px 4px #04184233,inset 0 -2px 5px rgba(var(--ray),.54),inset 0 0 3px #fff7,0 2px 6px #02061729,0 0 15px rgba(var(--tone),.23)}
+.glassbtn:hover:not(:disabled) .button-face:after{background-position:76% 50%}
+.glassbtn:hover:not(:disabled):after{opacity:1}
+.glassbtn:hover:not(:disabled)+.button-shadow{opacity:.55}
+.button-wrap .glassbtn:active:not(:disabled){transform:translateY(1px) scale(.964,.905);transition-duration:.11s}
+.glassbtn:active:not(:disabled):before{box-shadow:inset 0 3px 6px #00143470,inset 0 -3px 5px rgba(var(--ray),.55),0 3px 3px rgba(var(--ray),.33)}
+.glassbtn:active:not(:disabled) .button-face:after{background-position:96% 35%;--angle-2:-17deg}
+.glassbtn:disabled+.button-shadow{opacity:.16}
+.button-wrap .primary{--tone:43,150,255;--deep:13,82,211}
+.button-wrap .danger{--tone:237,77,102;--deep:146,25,60;--ray:255,185,175}
+.button-wrap .move.up{--tone:34,153,255;--deep:19,85,191;--ray:135,225,255}
+.button-wrap .move.down{--tone:12,200,163;--deep:0,113,109;--ray:131,255,227}
+.button-wrap .move[data-tone="2"]{--tone:158,109,254;--deep:95,53,184;--ray:226,196,255}
+.button-wrap .move[data-tone="3"]{--tone:250,132,67;--deep:164,65,21;--ray:255,219,168}
+.button-wrap .move[data-tone="4"]{--tone:250,103,179;--deep:173,34,114;--ray:255,187,226}
+@media(max-width:700px){.ops .button-face span{margin-left:0}}
 .ops .button-wrap[hidden]+.button-wrap{margin-left:0}
 .pair>.button-wrap{margin-left:10px}
 @supports not selector(:has(button:active)){.button-wrap .glassbtn:active:not(:disabled){transform:rotateX(25deg) scale(.975)}}
@@ -1446,6 +1876,190 @@ body:after{box-shadow:inset 0 1px 1px #ffffff4d,inset 0 -1px 1px #c5e1ff3d,inset
 #grab.pan{cursor:grab;user-select:none;touch-action:none}
 #grab.pan:active{cursor:grabbing}
 #grab.pan *{pointer-events:none}
+/* Volume cards and cover library */
+:root{--blue:#82d5ff;--mint:#77e8ce}
+button:focus:not(:focus-visible){outline:none}
+button:focus-visible,.disk:focus-visible{outline:2px solid #cce9ff;outline-offset:3px}
+#scroll main{animation:appear .38s ease-out}
+@keyframes appear{from{opacity:.3}to{opacity:1}}
+.logo{border-radius:14px;background:radial-gradient(ellipse at 32% -10%,#ffffffcc,transparent 36%),linear-gradient(145deg,#86f5ff,#369afa 38%,#565ff3 80%,#beabff);box-shadow:inset 0 1px 3px #fff9,inset 0 -3px 4px #d4ceff66,0 6px 12px #14244b70}
+.frame-tools:before{display:none}.frame-tools button{transition:background .28s,box-shadow .3s}
+[data-shell=native] .frame-tools{margin-left:21px;padding-left:9px}
+#refresh.working svg{animation:rotate .9s linear infinite}
+@keyframes rotate{to{transform:rotate(360deg)}}
+.driveGroup{position:relative}
+#traffic{position:absolute;pointer-events:none;overflow:visible;top:0;left:0;width:100%;height:100%;stroke-width:2;fill:none;stroke-linecap:round}
+.stream{stroke-dasharray:6 94;animation:travel 1.4s linear infinite;filter:drop-shadow(0 0 3px var(--from))}
+@keyframes travel{to{stroke-dashoffset:-100}}
+.disk{cursor:pointer;isolation:isolate;padding:18px 22px 19px;transition:box-shadow .3s,border-color .3s;user-select:none;background:linear-gradient(115deg,#e7f0ff08,transparent 80%),#05132a24}
+.disk:after{content:"";position:absolute;inset:0;top:0;left:0;width:100%;height:100%;border-radius:inherit;background:radial-gradient(ellipse at top left,var(--c),transparent 80%);opacity:.14;z-index:-1;transition:opacity .35s}
+.disk:hover:after,.disk[aria-pressed=true]:after{opacity:.28}
+.disk:hover,.disk.running,.disk[aria-pressed=true]{border-color:var(--c);box-shadow:0 10px 24px -11px #0204156b,inset 0 1px 6px #ffffff38}
+.driveName{padding-left:45px;height:21px;position:relative;font-size:17px}
+.driveName svg{position:absolute;left:0;top:1px;width:36px;height:36px;padding:6px;border-radius:12px;background:#ffffff10;box-shadow:inset 0 1px 1px #ffffff59,inset 0 0 0 1px #ffffff14}
+.pathLabel{padding-left:45px;font-size:12px;line-height:18px;color:#e6eeffde}
+.volume{flex:1}.volumeRight{flex:0 0 85px;justify-content:center;align-items:flex-end}
+.free{font-size:clamp(28px,2.77vw,38px);font-weight:550;margin-top:16px;letter-spacing:-1.35px}
+.free span{font-size:.58em}
+.dial{margin:0;width:84px;height:84px}.dial svg{stroke-width:6.7px}.arc{filter:drop-shadow(0 0 2px #c0e8ff40)}.dial span{font-size:12px}
+.capacity{font-size:12px}
+#library{background:linear-gradient(135deg,#0b142754,#0e132649),#080f2028;padding:0 8px 8px}
+#library .grid{padding:12px 15px}
+#library .row{border:0;border-radius:20px;transition:background .28s,box-shadow .3s}
+#library .row:after{display:none}#library .row:hover,#library .row:focus-within{background:#e5f2ff13;box-shadow:inset 0 1px 1px #ffffff21,inset 0 -1px 1px #f2faff09}
+#library .tag{color:var(--where)}.cover{transition:transform .39s cubic-bezier(.2,1.3,.3,1)}
+.cover img{display:block;width:100%;height:100%;object-fit:cover}
+.row:hover .cover{transform:scale(1.055)}
+#library .name{font-weight:600;letter-spacing:-.24px}
+#library .labels{padding:16px 15px 8px}
+.move-slot.tightSlot{padding-bottom:17px}
+.shortfall{position:absolute;top:calc(100% + 5px);color:#ffe0a6;font-size:11px;letter-spacing:0;font-weight:450;text-shadow:0 1px 2px #001a}
+.modes{touch-action:pan-y}.modes.dragging:before{transition:none;--stretch:1.13}
+.modes:before{background-color:color-mix(in srgb,var(--selected) 12%,transparent)}
+.search{width:clamp(210px,21vw,290px)}
+.coverTools{display:flex;align-items:center;flex-wrap:wrap;gap:3px}
+.coverTools button{font-size:13px;color:#acdfff}
+dialog{background:linear-gradient(145deg,#ffffff11,#abbcff05),#0b172ee6;border:1px solid #ffffff47}
+dialog[open]{animation:openGlass .35s cubic-bezier(.22,1.15,.42,1)}
+dialog.settings{transform-origin:90% 0}
+@keyframes openGlass{from{opacity:.05;transform:scale(.88) translateY(-13px)}to{opacity:1;transform:none}}
+dialog.planning{width:min(630px,95vw);padding:24px 27px;background:linear-gradient(155deg,#1d3552ee,#101a2fee 74%);box-shadow:0 20px 70px #02061666,inset 0 1px 2px #fff5}
+dialog::backdrop{background:#03071259;backdrop-filter:blur(4px)}
+.incoming,.step,.candidate,.candidate label{display:flex;align-items:center}
+.incoming{padding:12px 0 17px;border-bottom:1px solid #ffffff20}
+.incoming>div,.candidate span,.step>div{min-width:0}
+.incoming small,.step small,.candidate small,.budgets small{display:block;color:#cedff4;font-size:12px;margin-top:3px;overflow-wrap:anywhere}
+.gap{text-align:right;margin-left:auto;flex:none;padding-left:12px}
+.gap b{font-size:19px;color:#ffdd9e}
+.budgets{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;margin:15px 0 19px}
+.budgets>div{border:1px solid #ffffff20;background:#ffffff09;border-radius:15px;padding:9px 14px}
+.budgets b{font-size:18px;font-weight:580}.budgets .over{background:#ee6e5612;border-color:#ffc98c6b;color:var(--warn)}
+.planHead{font-size:15px}.planHead .bare{color:#a7dfff;padding:3px 6px}
+.choices{max-height:34vh;overflow:auto}
+.candidate{padding:10px;border:1px solid transparent;border-radius:15px;margin-bottom:4px;background:#060f232b}
+.candidate.picked{background:#64b7ff1f;border-color:#a6d8ff57}
+.candidate label{flex:1;min-width:0;cursor:pointer;margin-right:10px}
+.candidate input{flex:none}.candidate .cover{width:60px;height:39px;border-radius:9px;margin-right:11px}
+.candidate b{font-size:14px;font-weight:570;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block}
+.candidate select{max-width:130px;font-size:13px;padding:7px 10px;border-radius:11px;background:#ffffff0b}
+select option{background:#18283e;color:white}
+#advice{margin:12px 0 6px;font-size:14px;line-height:1.45}
+.step{padding:13px 0;gap:13px}.step+.step{border-top:1px solid #fff2}
+.step>b{display:grid;place-items:center;flex:none;border-radius:100%;background:#76baff21;color:#b1dfff;width:28px;height:28px;margin-right:10px}
+.step>span{margin-left:auto;white-space:nowrap;font-size:14px}
+#meta{max-height:140px;overflow:auto}
+@media(max-width:1060px){.disk{padding:16px}.dial{width:74px;height:74px}.volumeRight{flex-basis:74px}.free{font-size:28px}.capacity{font-size:12px}.search{width:180px}}
+@media(max-width:700px){.disk{padding:15px 20px}.free{margin-top:11px}.search{width:auto}.move-slot{grid-row:2;grid-column:3}#library .grid{padding:12px 8px}#library{padding:0 5px 5px}.modes button{padding:0 10px}.planning .cover{display:none}dialog.planning{padding:18px}.gap b{font-size:16px}.candidate{padding:9px 6px}.candidate select{width:95px}.gap{max-width:43%}.step strong{font-size:14px}}
+@media(prefers-reduced-motion:reduce){*,*:before,*:after{animation:none!important;transition:none!important}.button-wrap .glassbtn:hover:not(:disabled),.row:hover .cover{transform:none}}
+
+#title:focus{outline:none}
+.choices,#meta{scrollbar-color:#d6ecff78 transparent;scrollbar-width:thin}
+#library .move .shortfall{white-space:nowrap;pointer-events:none}
+.candidate input{appearance:none;display:grid;place-items:center;cursor:pointer;width:19px;height:19px;background:#c9e6ff10;border:1px solid #d6f0ff70;border-radius:6px;transition:background .22s}
+.candidate input:checked{background:#96d8ff;box-shadow:0 1px 5px #0f172840,inset 0 1px 2px #fff9}
+.candidate input:checked:after{content:"";width:5px;height:10px;border:solid #14233a;border-width:0 2px 2px 0;transform:translateY(-1px) rotate(45deg)}
+.candidate input:disabled{opacity:.42;cursor:default}
+@media (forced-colors:active){.candidate input{appearance:auto}}
+/* Tints remain visible on dark or neutral wallpapers. */
+.disk{--tint:32,140,255;--base:11,50,118;--crown:120,221,255}
+.disk.hdd{--tint:0,201,156;--base:2,75,79;--crown:120,255,217}
+.disk.extra{--tint:153,94,255;--base:63,33,124;--crown:215,176,255}
+.disk[data-tone="3"]{--tint:248,130,58;--base:94,43,12;--crown:255,203,127}
+.disk[data-tone="4"]{--tint:237,85,159;--base:103,16,71;--crown:255,174,217}
+.panel,.search,.modes{border:1px solid transparent;
+ box-shadow:inset 0 1px 3px #d9eaff30,inset 0 -2px 5px #94dfff17,0 7px 19px -8px #000b2939}
+.disks .disk{
+ background:radial-gradient(ellipse at 0% 7%,rgba(var(--tint),.32),transparent 70%),
+   radial-gradient(ellipse at 100% 105%,rgba(var(--tint),.3),transparent 60%),
+   linear-gradient(123deg,rgba(var(--base),.41),rgba(var(--base),.21));
+ box-shadow:inset 0 2px 4px rgba(var(--crown),.25),inset 0 -3px 8px rgba(var(--tint),.22),
+    inset 1px 0 3px rgba(var(--crown),.21),0 8px 20px -9px #00091d61;
+ border-color:transparent;border-radius:30px
+}
+.disks .disk:after{
+ opacity:.62;top:0;left:0;width:100%;height:100%;
+ background:radial-gradient(ellipse 43% 5px at 28% 0%,rgba(var(--crown),.75),transparent),
+            radial-gradient(ellipse 40% 7px at 76% 100%,rgba(var(--crown),.6),transparent),
+            linear-gradient(145deg,rgba(var(--tint),.18),transparent 62%);
+ filter:blur(1px)
+}
+.disk .driveName svg{color:var(--c);background:rgba(var(--tint),.19);box-shadow:inset 0 1px 3px rgba(var(--crown),.4),0 2px 6px #05102822}
+.disks .disk:hover:after,.disks .disk[aria-pressed=true]:after{opacity:1}
+.disks .disk:hover,.disks .disk.running,.disks .disk[aria-pressed=true]{
+ border-color:rgba(var(--crown),.32);
+ box-shadow:inset 0 2px 6px rgba(var(--crown),.36),inset 0 -2px 9px rgba(var(--tint),.32),0 2px 19px -4px rgba(var(--tint),.33)}
+.disk .arc{filter:drop-shadow(0 0 3px rgba(var(--crown),.32))}
+#library{background:linear-gradient(145deg,#071d3b52,#0c102847)}
+.lite #library{background:linear-gradient(145deg,#071d3b84,#0c102881);backdrop-filter:blur(5px) saturate(124%)}
+.lite .disk{backdrop-filter:blur(1.25px) saturate(125%)}
+.search,.modes{background:linear-gradient(143deg,#15448844,#1426503b)}
+.modes:before{background:linear-gradient(141deg,#488ff085,#2d66d046);box-shadow:inset 0 2px 4px #bdeaff59,inset 0 -2px 4px #b4eaff44,0 3px 7px #06133849}
+@media(prefers-reduced-motion:reduce){.button-wrap .glassbtn:active:not(:disabled){transform:none}}
+#demoLines[aria-pressed=true]{--tone:14,195,174;--deep:0,100,100;--ray:136,255,229}
+@media(max-width:890px){#demoLines{width:37px}#demoLines .button-face{padding:0}#demoLines .hideMobile{display:none}}
+@media(max-width:470px){html[data-shell=web] .ops>*+*{margin-left:5px}}
+@media(max-width:348px){html[data-shell=web] .brand .logo{display:none}}
+/* Only tint and residual light are painted by CSS. The virtual pane below
+   each element provides its actual refraction and directional highlights. */
+:root{--ink:#f7fbff;--muted:#d0dfec;--line:#c9e6ff1b;--blue:#8adeff;--mint:#84f7d8}
+body{font-family:"Segoe UI Variable Text","Segoe UI",Arial,sans-serif}
+body:after{box-shadow:inset 0 0 3px #def2ff26}
+.brand{font-weight:680;letter-spacing:-.92px}.brand b{color:#abddff}
+.logo{background:radial-gradient(ellipse at 29% 0%,#d1ffffa8,transparent 38%),linear-gradient(145deg,#59ddff,#1984f3 51%,#6958ee);box-shadow:inset 0 1px 3px #fff9,inset 0 -3px 6px #cbddff7a,0 5px 16px #04275a55}
+.disks{gap:18px}
+.disks .disk{border:0;border-radius:33px;padding:21px 24px;
+ background:radial-gradient(120% 126% at 2% 0%,rgba(var(--tint),.32),transparent 79%),
+            radial-gradient(92% 120% at 101% 110%,rgba(var(--tint),.22),transparent 82%),
+            linear-gradient(126deg,rgba(var(--base),.4),rgba(var(--base),.17));
+ box-shadow:inset 0 1px 5px rgba(var(--crown),.19),inset 0 -4px 11px rgba(var(--tint),.13),0 11px 22px -12px #020d25a6}
+.disks .disk:after{background:radial-gradient(ellipse 70% 37% at 33% -10%,rgba(var(--crown),.52),transparent),radial-gradient(ellipse 44% 17% at 71% 108%,rgba(var(--crown),.5),transparent);opacity:.5}
+.disk:before{background:radial-gradient(200px circle at var(--mx,20%) var(--my,12%),rgba(var(--crown),.14),transparent 100%)}
+.disks .disk[aria-pressed=true],.disks .disk.running,.disks .disk:hover{box-shadow:inset 0 1px 6px rgba(var(--crown),.44),inset 0 -4px 12px rgba(var(--tint),.34),0 7px 25px -10px rgba(var(--tint),.64)}
+.disk .driveName svg{border-radius:13px;width:38px;height:38px;padding:7px;top:0;background:linear-gradient(145deg,rgba(var(--crown),.16),rgba(var(--tint),.12));color:var(--c);box-shadow:inset 0 1px 2px rgba(var(--crown),.55),inset 0 -2px 6px rgba(var(--tint),.17),0 3px 9px #0e1e3822}
+.driveName,.pathLabel{padding-left:49px}.driveName{font-weight:620}.free{margin-top:17px;font-weight:580;letter-spacing:-1.6px}
+.free span{font-size:.54em;letter-spacing:-.3px}.capacity{font-size:13px;color:#ebf6ffdf}
+.dial{width:85px;height:85px}.dial:before{content:'';position:absolute;inset:5px;border-radius:50%;background:radial-gradient(ellipse at 41% 30%,rgba(var(--crown),.15),rgba(var(--base),.26) 72%);box-shadow:inset 0 0 12px rgba(var(--base),.28)}
+.dial strong,.dial span{position:relative}.dial svg{stroke-width:6.25px}.dial .arc{filter:drop-shadow(0 1px 3px rgba(var(--tint),.55))}
+.search,.modes{box-shadow:inset 0 1px 4px #d1edff24,0 5px 15px -6px #000c253b;background:linear-gradient(145deg,#22538932,#00133144)}
+.modes:before{background:linear-gradient(155deg,#8cdcff40,#3e8eff26 63%,#92d8ff3b);box-shadow:inset 0 1px 3px #eef9ff6b,inset 0 -2px 4px #9accff44,0 1px 5px #06133849}
+#library{background:linear-gradient(136deg,#08193569,#070e225e);border-radius:31px;box-shadow:inset 0 1px 4px #d4efff27,inset 0 -3px 8px #9ecaff14,0 13px 28px -17px #030e26cc}
+#library .labels{padding-top:17px;padding-bottom:9px;color:#d9ecffe3;font-size:12px}
+#library .row{border-radius:20px;min-height:77px}
+#library .row:hover,#library .row:focus-within{background:linear-gradient(100deg,#a3d8ff12,#e7f7ff14)}
+#library .cover{box-shadow:0 3px 8px #020c212b,inset 0 1px 3px #fff2}
+#library .path{color:#daeaffc7}.size{font-variant-numeric:tabular-nums}.unknown{opacity:.55}
+#library .tag{font-size:12px;line-height:24px;padding:0 10px;border-radius:99px;background:#a9d8ff0b}
+#library .tag:before{box-shadow:0 0 7px currentColor}
+#library.compactSizes .size,#library.compactSizes .labels>span:nth-child(2){display:none}
+@media(min-width:701px){#library.compactSizes .grid{grid-template-columns:minmax(0,1fr) minmax(112px,19%) 144px}}
+.glassbtn:before{
+ background:radial-gradient(ellipse at 77% 135%,rgba(var(--ray),.57),transparent 55%),
+            radial-gradient(ellipse at 9% -28%,rgba(var(--ray),.49),transparent 54%),
+            linear-gradient(147deg,rgba(var(--tone),.58),rgba(var(--deep),.56) 57%,rgba(var(--tone),.51));
+ box-shadow:inset 0 2px 5px rgba(var(--ray),.21),inset 0 -3px 6px rgba(var(--tone),.31),
+            0 4px 9px #02061739,0 0 10px rgba(var(--tone),.08);filter:blur(.63px)
+}
+.glassbtn:after{opacity:calc(.49 * var(--glint,1));filter:blur(1px)}
+.button-wrap .move{min-width:118px;height:40px}
+.button-wrap .move.up{--tone:43,161,255;--deep:10,92,196;--ray:145,230,255}
+.button-wrap .move.down{--tone:2,193,166;--deep:2,103,103;--ray:125,255,219}
+.button-wrap .move[data-tone="2"]{--tone:145,112,255;--deep:82,47,181;--ray:221,200,255}
+.button-face:after{background:linear-gradient(var(--angle-2),transparent 31%,#ffffff22 49%,transparent 65%) 0% 50% / 230% 160% no-repeat}
+.button-wrap .glassbtn:hover:not(:disabled){transform:translateX(var(--pull,0)) scale(.986)}
+.glassbtn:hover:not(:disabled):before{filter:blur(.56px) brightness(1.13) saturate(1.15)}
+.button-wrap .glassbtn:active:not(:disabled){transform:translateY(1px) scale(.964,.92)}
+.lite .disk{backdrop-filter:saturate(132%) blur(1px)}
+.lite #library{background:linear-gradient(145deg,#071d3b88,#0c102898);backdrop-filter:blur(4px) saturate(123%)}
+dialog,dialog.planning{background:radial-gradient(ellipse at 10% -19%,#319bff32,transparent 54%),linear-gradient(145deg,#112444df,#080e21ea);box-shadow:inset 0 1px 3px #e6f4ff4a,inset 0 -3px 9px #a0caff19,0 23px 65px #02061780;border:1px solid #d5edff33;border-radius:29px;backdrop-filter:blur(24px) saturate(138%)}
+dialog::backdrop{background:#01071938;backdrop-filter:blur(2px)}
+dialog.settings{width:min(540px,94%)}.tuning input{accent-color:#80d2ff}
+.budgets>div{background:linear-gradient(125deg,#2c8aba20,#446eca12)}
+.candidate.picked{background:linear-gradient(120deg,#2692e533,#4197ff16)}
+.candidate .measure{color:#c6def2}
+@media(max-width:1110px){.disks .disk{padding:18px}.dial{width:72px;height:72px}.volumeRight{flex-basis:72px}.capacity{font-size:12px}}
+@media(max-width:890px){.button-wrap .move{min-width:101px}#library.compactSizes .grid{grid-template-columns:minmax(0,1fr) 114px 112px}}
+@media(max-width:700px){.disks{gap:12px}.disks .disk{padding:16px 21px}.free{margin-top:9px}.dial{width:69px;height:69px}#library.compactSizes .grid{grid-template-columns:1fr auto auto}.row .where{white-space:nowrap}#library .tag{padding:0 4px}}
+@media(prefers-reduced-motion:reduce){.button-wrap .glassbtn:active:not(:disabled){transform:none}}
 </style></head>
 <body>
 <canvas id="bg"></canvas><canvas id="optics"></canvas><canvas id="lite" hidden></canvas><div id="dark"></div>
@@ -1461,7 +2075,7 @@ body:after{box-shadow:inset 0 1px 1px #ffffff4d,inset 0 -1px 1px #c5e1ff3d,inset
 </button>
 <button type="button" id="winClose" title="Закрыть" aria-label="Закрыть окно"><svg viewBox="0 0 20 20"><path d="m4.5 4.5 11 11m0-11-11 11"/></svg></button>
 </div></header>
-<section class="disks" id="drives"></section>
+<div class="driveGroup"><section class="disks" id="drives"></section><svg id="traffic" aria-hidden="true" style="display:none"></svg></div>
 <div id="progress" class="panel" role="status" hidden></div>
 <div id="notice" role="alert" hidden></div>
 <div class="spread bar"><div class="flex"><h1>Мои игры</h1><span class="num" id="count">0</span></div>
@@ -1493,7 +2107,7 @@ const glyphs={
  eye:'<path d="M2 12Q12-4 22 12 12 28 2 12Z"/><circle cx="12" cy="12" r="3"/>'
 };
 function icon(k,n=16){return '<svg aria-hidden="true" width="'+n+'" height="'+n+'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round">'+glyphs[k]+'</svg>'}
-function art(g){
+function fallbackArt(g){
  let a=g.art;
  if(a==null)a=[/hogwarts/i,/call[. ]of[. ]duty/i,/cyberpunk/i,/red[. ]dead/i,/forza/i].findIndex(x=>x.test(g.name));
  if(a===-1){
@@ -1509,7 +2123,7 @@ function art(g){
  ['#1e1937','#e83d29','#aa2421','#250f1d','#ffd060',74,42],
  ['#3233a9','#df78aa','#59539f','#1e1e4a','#ffe8d6',114,33]
  ][a];
- const id='sky'+(++art.counter);
+ const id='sky'+(++fallbackArt.counter);
  const tree='<path d="M0 0 -3 8 -1 8 -5 16 -2 16 -7 24 7 24 2 16 5 16 1 8 3 8Z"/>';
  let draw='<path fill="'+mountain+'" d="M0 54 16 29 31 45 45 38 62 57 77 41 96 53 130 31 142 47 160 32V96H0Z"/>';
  if(a===0){
@@ -1531,83 +2145,99 @@ function art(g){
  return '<div class="cover"><svg preserveAspectRatio="xMidYMid slice" viewBox="0 0 160 96" aria-hidden="true"><defs><linearGradient id="'+id+'" x2="0" y2="1"><stop stop-color="'+sky+'"/><stop offset=".67" stop-color="'+haze+'"/></linearGradient></defs><rect width="160" height="96" fill="url(#'+id+')"/><circle cx="'+x+'" cy="'+y+'" r="'+(a===3?32:a===0?13:19)+'" fill="'+sun+'"/><g fill="'+dark+'">'+draw+'</g></svg></div>'
 }
 
-art.counter=0;
+fallbackArt.counter=0;
 
 </script>
 <script id="fragment" type="x-shader/x-fragment">
 precision highp float;
-uniform vec2 res,point;
+uniform vec2 res,point,texels;
 uniform vec4 box,crop,profile,material;
-uniform float rad,scale;
+uniform float rad,scale,inclination;
 uniform sampler2D wide,soft;
+
 float luma(vec3 x){return dot(x,vec3(.2126,.7152,.0722));}
+// Cross-section from the outer rim (t=0) to the plane (t=1).
+// Return height in bevel widths and the derivative dh/dt.
+vec2 section(float t,bool lip){
+ float u=1.-t, u2=u*u;
+ float h=sqrt(sqrt(max(0.,1.-u2*u2)));
+ float slope=u2*u/max(.00001,h*h*h);
+ if(lip){
+  float w=t*t*t*(10.+t*(-15.+6.*t));
+  float dw=30.*t*t*u2;
+  slope=slope*(1.-2.*w)+(1.-2.*h)*dw;
+  h=mix(h,1.-h,w);
+ }
+ return vec2(h,slope);
+}
 void main(){
  vec2 pos=vec2(gl_FragCoord.x,res.y-gl_FragCoord.y);
  vec2 p=(pos-box.xy)/scale,halfSize=box.zw/scale;
  float r=rad/scale;
- vec2 distanceXY=halfSize-abs(p);
- vec2 q=r-distanceXY;
- float d=r-length(max(q,0.))-min(0.,max(q.x,q.y));
- bool frame=material.w<.5;
- bool small=material.w>2.5;
- if(d<0. || (frame&&d>profile.x))discard;
- vec2 g=.5*(q+sqrt(q*q+vec2(4.)));
- vec2 normal=normalize(sign(p)*g+vec2(.0001));
- vec2 rel=p/max(halfSize,vec2(1.));
- vec2 delta=(point-pos)/scale;
- float nearLight=exp(-dot(delta,delta)/(small?5600.:41500.));
- float power=material.y*(1.+nearLight*(.075+.13*material.z));
- // Broad continuous shoulders. At the join both the displacement and its
- // first derivative go to zero. No normal discontinuity along corner bisectors.
- vec2 width=min(halfSize,vec2(profile.x));
- vec2 u=clamp(1.-distanceXY/width,0.,1.);
- vec2 curve=u*u*(1.65-.65*u);
- vec2 reach=min(halfSize*.76,vec2(profile.y))*power;
- vec2 pixel=crop.zw*scale/res;
- vec2 original=crop.xy+crop.zw*pos/res;
- vec2 space=mix(original,1.-original,step(vec2(0.),p))/pixel-distanceXY;
- // Near a monitor boundary reduce excursion smoothly, without smearing a clamped texel.
- vec2 available=max(vec2(0.),space);
- vec2 amount=min(reach,available*.92);
- vec2 shift=sign(p)*amount*curve*(1.-.24*rel.yx*rel.yx);
- // A shallow dome links the centre to the curved sides.
- float dome=1.-(1.-pow(abs(rel.x),4.))*(1.-pow(abs(rel.y),4.));
- shift+=rel*profile.w*(.18+.82*dome)*power;
- shift-=sign(p)*max(vec2(0.),reach-amount)*curve*.145;
- // Soft, local drag in the surrounding glass. Its envelope vanishes at the edge.
- if(!frame){
-  shift+=delta*(.055+.065*material.z)*nearLight*power*smoothstep(0.,24.,d);
+ vec2 q=abs(p)-halfSize+r,corner=max(q,0.);
+ float d=r-length(corner)-min(0.,max(q.x,q.y));
+ float k=material.w;
+ bool frame=k<.5,lip=k>4.5;
+ float width=min(profile.x,min(halfSize.x,halfSize.y));
+ if(d<-.7/scale||(frame&&d>width+.1))discard;
+ vec2 texPerPx=max(.001*vec2(1.),texels*crop.zw/res);
+ vec2 inset=min(.5*res,max(vec2(.5),.501/texPerPx));
+ vec2 at=pos;
+ float t=clamp(d/width,0.,1.);
+ float spec=0.,edge=0.,nearLight=0.;
+ if(t<1.){
+  // Outward direction of the rounded rectangle. At a corner the normal rotates.
+  float axis=smoothstep(-1.,1.,q.x-q.y);
+  vec2 normals=mix(vec2(axis,1.-axis),corner,smoothstep(.0,1.3,length(corner)));
+  vec2 dir=normalize(normals+vec2(.000001))*sign(p);
+  vec2 surface=section(t,lip);
+  vec3 n=normalize(vec3(dir*surface.y,1.));
+  // At zero tilt this is orthographic Kube refraction. For a raking
+  // view, project the incident slope along the local tangent. Subtract
+  // the flat pane's optical path so the wallpaper stays registered.
+  vec2 slope=lip?vec2(0.):vec2(.47,.883)*inclination;
+  slope-=dir*dot(slope,dir);
+  // Only the tangent component that projects onto the glass plane
+  // reaches the rolled edge. Compare it with the flat face at full tilt.
+  vec2 incidentSlope=slope*(n.z*n.z);
+  vec3 incoming=normalize(vec3(incidentSlope,-1.));
+  vec3 ray=refract(incoming,n,1./1.5);
+  vec3 flatRay=refract(normalize(vec3(slope,-1.)),vec3(0.,0.,1.),1./1.5);
+  float thickness=profile.y+width*surface.x;
+  vec2 offset=thickness*(ray.xy/max(.001,-ray.z)-incidentSlope)
+       -(profile.y+(lip?0.:width))*(flatRay.xy/(-flatRay.z)-slope);
+  float limit=min(halfSize.x,halfSize.y)*.87;
+  offset*=material.y;
+  offset*=min(1.,limit/max(.001,length(offset)));
+  vec2 lo=box.xy-box.zw+.5, hi=box.xy+box.zw-.5;
+  at=clamp(at+offset*scale,lo,hi);
+  vec2 delta=(point-pos)/scale;
+  nearLight=exp(-dot(delta,delta)/(k>=3.?9200.:57000.));
+  vec2 source=normalize(vec2(-.52,-.89)+.62*nearLight*delta/max(1.,length(delta)));
+  float facing=dot(dir,source);
+  float shine=pow(max(0.,facing),4.)+.69*pow(max(0.,-facing),5.);
+  float tilt=length(n.xy);
+  float rim=exp(-max(0.,d)/1.08);
+  float shoulder=pow(max(0.,1.-abs(n.z-.56)),6.);
+  edge=tilt*tilt;
+  spec=profile.w*(.14+.86*shine+.22*nearLight)*
+      (.68*rim+.235*edge+.12*shoulder)*(1.+material.z*.26*nearLight);
  }
- vec2 uv=original+shift*pixel;
- float roll=max(curve.x,curve.y);
- vec2 fringe=normal*pixel*.34*power*roll;
- vec3 detail=texture2D(wide,uv).rgb;
- if(roll>.01){
-  detail.r=texture2D(wide,uv+fringe).r;
-  detail.b=texture2D(wide,uv-fringe).b;
- }
- vec3 haze=texture2D(soft,uv).rgb;
- float f=exp(-d/(small?3.5:9.5));
- float rim=exp(-d*1.35);
- float lightness=luma(haze);
- float protect=frame?0.:.36*smoothstep(.22,.96,lightness);
- vec3 glass=mix(detail,haze,profile.z*(1.-.6*roll));
- float falloff=smoothstep(0.,1.,1.-d/profile.x);
- float shade=material.x*(1.-.4*falloff);
- glass=mix(glass,vec3(.012,.039,.102),shade)*(1.-protect);
- glass=mix(vec3(luma(glass)),glass,1.+.17*falloff);
- vec2 dir=delta/max(1.,length(delta));
- float cosine=dot(normal,normalize(vec2(-.52,-.96)+.55*nearLight*dir));
- float highlight=.18+.54*pow(max(cosine,0.),3.)+.30*pow(max(-cosine,0.),4.);
- float sheen=(.15+.75*highlight+.31*nearLight)*(.58*rim+.108*f);
- vec3 reflection=texture2D(soft,uv+normal*pixel*profile.y*.45).rgb;
- glass+=reflection*(.08*falloff+.16*f);
- glass+=vec3(.89,.94,1.)*(sheen+.073*nearLight*falloff+.065*material.z*nearLight);
- if(!frame){
-  glass+=vec3(.92,.96,1.)*(.053+.025*(1.-lightness)+.029*nearLight);
-  glass+=.029*vec3(.85,.91,1.)*(1.-rel.y);
- }
- float alpha=frame?smoothstep(0.,.44,falloff):smoothstep(0.,1.,d*scale);
+ // Limit bilinear sampling to the window. Soft taps have a wider footprint.
+ at=clamp(at,inset,res-inset);
+ vec2 uv=crop.xy+crop.zw*at/res;
+ vec2 room=min(at,res-at)*texPerPx;
+ float safe=smoothstep(30.,46.,min(room.x,room.y));
+ vec3 raw=texture2D(wide,uv).rgb;
+ vec3 glass=mix(raw,texture2D(soft,uv).rgb,profile.z*safe*(1.-.84*edge));
+ float lum=luma(glass);
+ glass=mix(vec3(lum),glass,1.+(frame?0.:.21)+.36*edge);
+ glass=mix(glass,vec3(.012,.039,.102),material.x*(1.-.43*edge));
+ if(!frame)glass*=1.-.42*smoothstep(.35,.91,lum);
+ // A separate specular field leaves the middle clear even on a dark wallpaper.
+ glass+=vec3(.86,.95,1.)*spec+vec3(.15,.43,.70)*(.07+.07*nearLight)*edge;
+ float alpha=smoothstep(-.55,1.15,d*scale);
+ if(frame)alpha*=1.-smoothstep(.82,1.,t);
  gl_FragColor=vec4(clamp(glass,0.,1.)*alpha,alpha);
 }
 </script>
@@ -1737,7 +2367,7 @@ const light=(()=>{
    gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());
    gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,1,-1,-1,1,1,1]),gl.STATIC_DRAW);
    gl.enableVertexAttribArray(v);gl.vertexAttribPointer(v,2,gl.FLOAT,false,0,0);
-   for(const name of ['res','point','box','crop','rad','scale','wide','soft','profile','material'])U[name]=gl.getUniformLocation(program,name);
+   for(const name of ['res','point','box','inclination','texels','crop','rad','scale','wide','soft','profile','material'])U[name]=gl.getUniformLocation(program,name);
    tex=[gl.createTexture(),gl.createTexture()];gl.uniform1i(U.wide,0);gl.uniform1i(U.soft,1);
    gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
    canvas.hidden=false;document.documentElement.classList.add('optical')
@@ -1746,13 +2376,14 @@ const light=(()=>{
  let latest=screenFallback(),nativeOK=false,board=null,displayKey='',needsView=true,stream=null;
  let uv=[0,0,1,1];
  function mapTextures(){
+  if(!gl)return;
   try{
    const a=board.surface,soft=document.createElement('canvas');
    soft.width=Math.ceil(a.width/3);soft.height=Math.ceil(a.height/3);
-   const s=soft.getContext('2d');s.filter='blur(1.25px)';
+   const s=soft.getContext('2d');s.filter='blur(2.4px)';
    s.drawImage(a,0,0,soft.width,soft.height);s.filter='none';
    s.globalCompositeOperation='destination-over';s.drawImage(a,0,0,soft.width,soft.height);
-   board.soft=soft;if(!gl)return;
+
    for(let i=0;i<2;i++){
     gl.activeTexture(gl.TEXTURE0+i);gl.bindTexture(gl.TEXTURE_2D,tex[i]);
     gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,i?soft:a);
@@ -1763,6 +2394,7 @@ const light=(()=>{
   }catch(e){fallback()}
  }
  function updateView(){
+  if(checkMode)calibration();
   if(!picture)return;
   const w=bg.clientWidth||innerWidth,h=bg.clientHeight||innerHeight;
   if(w<2||h<2||!innerWidth||!innerHeight)return;
@@ -1780,11 +2412,12 @@ const light=(()=>{
   // Crop the same screen pixels for the ordinary background and the glass shader.
   const [u,v,du,dv]=uv;
   ctx.fillStyle=g.color;ctx.fillRect(0,0,W,H);
+  surfacePixels=null;
   ctx.drawImage(board.surface,-W*u/du,-H*v/dv,W/du,H/dv);
   if(!gl)return;
   if(canvas.width!==W||canvas.height!==H){canvas.width=W;canvas.height=H}
   gl.viewport(0,0,W,H);gl.useProgram(program);
-  gl.uniform2f(U.res,W,H);gl.uniform1f(U.scale,ratio);gl.uniform4fv(U.crop,uv)
+  gl.uniform2f(U.res,W,H);gl.uniform2f(U.texels,board.surface.width,board.surface.height);gl.uniform1f(U.scale,ratio);gl.uniform4fv(U.crop,uv)
  }
  function resize(){
   if(!nativeOK)latest=screenFallback();
@@ -1813,8 +2446,10 @@ const light=(()=>{
   addEventListener('pageshow',connect);connect()
  }
  // Distances are CSS pixels. A flat central pane keeps the desktop registration exact.
- // [width of curved zone, sample reach, diffusion, dome displacement]
- const forms=[[88,53,.13,0],[74,47,.68,5],[64,32,.84,0],[19,10,.39,1.3]];
+ // [bevel width, glass thickness, diffusion, specular gain] in CSS units.
+ const profiles=[[17,10,0,.82],[33,21,.44,1.02],[23,13,.89,.66],
+              [13,8,.43,.76],[13,7,.33,1.04],[9,4,.32,.82]];
+ let forms=profiles,inclination=0;
  const scroll=$('scroll');
  let shade=.42,strength=1,pressed=0,pressure=0,hover=null;
  let target=pointer,previous=0;
@@ -1824,12 +2459,25 @@ const light=(()=>{
  }
  function surfaces(){
   const items=[];
-  for(const el of document.querySelectorAll('main .lens,main .search,main .modes,main #progress')){
+  for(const el of document.querySelectorAll('main .lens,main .search,main .modes,main #progress,main .glassbtn')){
    const r=el.getBoundingClientRect();
    if(r.bottom<0||r.top>innerHeight||r.right<0||!r.height||!r.width)continue;
-   const kind=el.id==='library'?2:el.classList.contains('panel')?1:3;
-   const radius=kind===3?r.height*.5:(el.id==='progress'?20:29);
+   const kind=el.classList.contains('glassbtn')?4:el.id==='library'?2:el.classList.contains('panel')?1:3;
+   const radius=kind>=3?r.height*.5:(parseFloat(getComputedStyle(el).borderTopLeftRadius)||29);
    items.push([r.left,r.top,r.width,r.height,radius,kind])
+  }
+  // The selected capsule has its own raised lip and shallow concave centre.
+  const bar=$('filters');
+  if(bar.querySelector('.selected')){
+   const cs=getComputedStyle(bar,'::before'),r=bar.getBoundingClientRect();
+   const w=parseFloat(cs.width),h=parseFloat(cs.height);
+   if(w>0&&h>0&&r.bottom>0&&r.top<innerHeight){
+    let shift=parseFloat(bar.style.getPropertyValue('--pillX'))||4,stretch=1;
+    if(window.DOMMatrixReadOnly&&cs.transform!=='none'){
+     const mat=new DOMMatrixReadOnly(cs.transform);shift=mat.m41;stretch=mat.a
+    }
+    items.push([r.left+1+shift+w*(1-stretch)*.5,r.top+5,w*stretch,h,h/2,5])
+   }
   }
   // Draw the window first so it never covers the interior lenses.
   const radius=document.documentElement.classList.contains('zoomed')?0:12;
@@ -1838,7 +2486,7 @@ const light=(()=>{
  }
  function gpu(items){
   gl.disable(gl.SCISSOR_TEST);gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT);
-  gl.enable(gl.SCISSOR_TEST);gl.uniform2f(U.point,pointer[0]*ratio,pointer[1]*ratio);
+  gl.enable(gl.SCISSOR_TEST);gl.uniform2f(U.point,pointer[0]*ratio,pointer[1]*ratio);gl.uniform1f(U.inclination,inclination);
   // Only process a perimeter band for the window. Its centre uses the original background.
   const W=canvas.width,H=canvas.height;
   function region(x,y,w,h){
@@ -1861,74 +2509,86 @@ const light=(()=>{
   }
   gl.disable(gl.SCISSOR_TEST)
  }
- // Canvas 2D: separable remapping of the same wallpaper. Nonuniform sample
- // intervals form continuous curves instead of repeating or folding pixels.
- const strip=document.createElement('canvas'),sctx=strip.getContext('2d');
- function slices(origin,length,min,max,span,reach,lo,hi){
-  const half=length/2,band=Math.min(half,span);
-  const a=Math.min(reach,Math.max(0,origin-lo)*.92);
-  const b=Math.min(reach,Math.max(0,hi-origin-length)*.92);
-  const map=p=>{
-   const t=Math.max(0,1-Math.min(p-origin,origin+length-p)/band);
-   const v=p<origin+half?-a:b;
-   return p+v*t*t*(1.65-.65*t)
-  };
-  const out=[];
-  let i=Math.max(min,origin),end=Math.min(max,origin+length);
-  while(i<end){
-   const j=Math.min(end,i>=origin+band&&i<origin+length-band?origin+length-band:i+2);
-   if(j<=i)break;
-   out.push([i,j-i,map(i),map(j)-map(i)]);i=j
+ // Same virtual cross section as the shader. Cache one radius instead of
+ // tracing identical rays on every frame in the CPU fallback.
+ const radialMaps=new Map();
+ function traceSection(t,width,depth,lip){
+  t=Math.min(1,Math.max(0,t));
+  const u=1-t;
+  let h=Math.sqrt(Math.sqrt(1-u**4)),slope=u**3/Math.max(.00001,h**3);
+  if(lip){
+   const w=t**3*(10+t*(-15+6*t)),dw=30*t*t*u*u;
+   slope=slope*(1-2*w)+(1-2*h)*dw;h+=(1-2*h)*w
   }
-  return out
+  const theta=Math.atan(slope),through=Math.asin(Math.sin(theta)/1.5);
+  return [(depth+h*width)*Math.tan(theta-through),Math.sin(theta)**2,Math.cos(theta),Math.sin(theta),depth+h*width]
  }
+ function radialMap(k,width){
+  const key=k+'@'+width+'@'+forms[k][1];
+  if(radialMaps.has(key))return radialMaps.get(key);
+  if(radialMaps.size>28)radialMaps.clear();
+  const map=new Float32Array(257*5);
+  for(let i=0;i<=256;i++)map.set(traceSection(i/256,width,forms[k][1],k===5),5*i);
+  radialMaps.set(key,map);return map
+ }
+ let surfacePixels=null,fallbackPixels=null;
  function software(items){
-  const c=liteCtx;
-  if(!c||!board)return;
+  const c=liteCtx;if(!c||!board)return;
   const W=bg.width,H=bg.height;
-  if(c.canvas.width!==W||c.canvas.height!==H){c.canvas.width=W;c.canvas.height=H}
-  const pad=Math.ceil(125*ratio);
-  if(strip.width!==W||strip.height!==H+2*pad){strip.width=W;strip.height=H+2*pad}
-  c.clearRect(0,0,W,H);
-  for(const bounds of items){
-   const k=bounds[5],f=forms[k];
-   const [x,y,w,h,r]=bounds.slice(0,5).map(a=>Math.round(a*ratio));
-   if(!w||!h)continue;
-   const a=x+w,b=y+h;
-   const radius=Math.min(r,w/2,h/2);
-   c.save();c.beginPath();c.moveTo(x+radius,y);
-   c.arcTo(a,y,a,b,radius);c.arcTo(a,b,x,b,radius);
-   c.arcTo(x,b,x,y,radius);c.arcTo(x,y,a,y,radius);c.closePath();c.clip();
-   const [u,v,du,dv]=uv,src=k===0?board.surface:board.soft;
-   const sx=du*src.width/W,sy=dv*src.height/H;
-   const extent=f[0]*ratio,reach=Math.min(f[1]*ratio*strength,w*.34,h*.34);
-   const left=-u*W/du,top=-v*H/dv,right=(1-u)*W/du,bottom=(1-v)*H/dv;
-   const xs=slices(x,w,0,W,extent,reach,left,right);
-   const ys=slices(y,h,0,H,extent,reach,top,bottom);
-   const sy0=Math.max(-pad,y-pad),sy1=Math.min(H+pad,b+pad);
-   sctx.clearRect(x,sy0+pad,w,sy1-sy0);
-   for(const [i,n,start,size] of xs){
-    sctx.drawImage(src,(start-left)*sx,(sy0-top)*sy,size*sx,(sy1-sy0)*sy,i,sy0+pad,n,sy1-sy0)
+  if(c.canvas.width!==W||c.canvas.height!==H){c.canvas.width=W;c.canvas.height=H;fallbackPixels=null}
+  if(!surfacePixels)surfacePixels=ctx.getImageData(0,0,W,H).data;
+  if(!fallbackPixels)fallbackPixels=c.createImageData(W,H);
+  const target=fallbackPixels.data,src=surfacePixels;
+  target.fill(0);
+  for(const [x,y,w,h,r,k] of items){
+   const f=forms[k],rx=w/2,ry=h/2,rad=Math.min(r,rx,ry),band=Math.min(f[0],rx,ry);
+   if(band<1)continue;
+   const lookup=radialMap(k,band),cx=x+rx,cy=y+ry;
+   const l=Math.max(0,Math.floor(x*ratio)),a=Math.max(0,Math.floor(y*ratio));
+   const b=Math.min(W,Math.ceil((x+w)*ratio)),end=Math.min(H,Math.ceil((y+h)*ratio));
+   const maxShift=.87*Math.min(rx,ry);
+   for(let j=a;j<end;j++){
+    const py=(j+.5)/ratio-cy,vy=Math.abs(py)-ry+rad;
+    const skip=vy<rad-band,mid=Math.floor((x+w-band)*ratio);
+    for(let i=l;i<b;i++){
+     if(skip&&i>=Math.ceil((x+band)*ratio)&&i<mid){i=mid-1;continue}
+     const px=(i+.5)/ratio-cx,vx=Math.abs(px)-rx+rad;
+     const dx=Math.max(0,vx),dy=Math.max(0,vy),dist=Math.sqrt(dx*dx+dy*dy);
+     const d=rad-dist-Math.min(0,Math.max(vx,vy));
+     if(d<-.5/ratio||d>=band)continue;
+     const nx=Math.sign(px)*(dist?dx/dist:Number(vx>vy));
+     const ny=Math.sign(py)*(dist?dy/dist:Number(vx<=vy));
+     const t=Math.max(0,d/band),slot=5*Math.round(256*t);
+     let ox=-nx*lookup[slot],oy=-ny*lookup[slot];
+     if(inclination&&k!==5){
+      const tilt=(.883*nx-.47*ny)*inclination;
+      const nz=lookup[slot+2],incident=tilt*nz*nz;
+      const z2=(2/3)/Math.sqrt(1+incident*incident),flat=(2/3)/Math.sqrt(1+tilt*tilt);
+      const c=z2*nz,eta=c-Math.sqrt(5/9+c*c);
+      const down=z2-eta*nz,thick=lookup[slot+4];
+      const normal=thick*eta*lookup[slot+3]/down;
+      const tangent=incident*thick*(z2/down-1)-tilt*(band+f[1])*(flat/Math.sqrt(5/9+flat*flat)-1);
+      ox=nx*normal-ny*tangent;oy=ny*normal+nx*tangent
+     }
+     const reach=Math.min(strength,maxShift/Math.max(.001,Math.sqrt(ox*ox+oy*oy)))*ratio;
+     const sx=Math.max(l,Math.min(b-1,W-1.001,i+ox*reach)),sy=Math.max(a,Math.min(end-1,H-1.001,j+oy*reach));
+     const ix=sx|0,iy=sy|0,fx=sx-ix,fy=sy-iy;
+     const p=4*(iy*W+ix),q=p+4*W,out=4*(j*W+i);
+     const edge=lookup[slot+1],facing=-.505*nx-.863*ny;
+     const spec=f[3]*(.14+.86*Math.max(0,facing)**4+.59*Math.max(0,-facing)**5)*
+      (.61*Math.exp(-Math.max(0,d)/1.08)+.20*edge+.095*(1-Math.abs(lookup[slot+2]-.56))**6);
+     const shadeAt=shade*(1-.43*edge);
+     const mix=Math.min(1,Math.max(0,.5+d*ratio))*Math.min(1,(1-t)*5);
+     for(let ch=0;ch<3;ch++){
+      const top=src[p+ch]+(src[p+ch+4]-src[p+ch])*fx;
+      const bottom=src[q+ch]+(src[q+ch+4]-src[q+ch])*fx;
+      target[out+ch]=(top+(bottom-top)*fy)*(1-shadeAt)+(ch===0?3:ch===1?10:26)*shadeAt+spec*(ch===0?219:ch===1?242:255)
+     }
+     target[out+3]=255*mix
+    }
    }
-   for(const [i,n,start,size] of ys){
-    c.drawImage(strip,x,start+pad,w,size,x,i,w,n)
-   }
-   c.fillStyle='rgba(4,11,26,'+Math.min(.9,shade+(k?.035:0))+')';
-   c.fillRect(x,y,w,h);
-   if(k){
-    const glow=c.createLinearGradient(x,y,x,b);
-    glow.addColorStop(0,'#e4f0ff28');glow.addColorStop(1,'#e6f4ff10');
-    c.fillStyle=glow;c.fillRect(x,y,w,h)
-   }
-   const rim=c.createLinearGradient(x,y,a,b);
-   rim.addColorStop(0,'#f4fcff');rim.addColorStop(.34,'#d7eaff51');
-   rim.addColorStop(.68,'#b4d6ff23');rim.addColorStop(1,'#e1f8ffed');
-   c.strokeStyle=rim;
-   for(const [width,alpha] of [[10,.025],[3,.08],[1.5,.4]]){
-    c.lineWidth=width*ratio;c.globalAlpha=alpha;c.stroke()
-   }
-   c.restore()
   }
+  c.putImageData(fallbackPixels,0,0)
  }
  function paint(now){
   scheduled=0;if(document.hidden)return;
@@ -1945,8 +2605,13 @@ const light=(()=>{
   if(Math.abs(pressure-pressed)<.012)pressure=pressed;
   const items=surfaces();
   if(gl)gpu(items);else software(items);
-  if(gl&&(pointer!==target||pressure!==pressed))redraw()
+  if((gl&&(pointer!==target||pressure!==pressed))||now<until)redraw()
  }
+ let until=0;
+ function follow(ms=450){if(!reduced){until=performance.now()+ms;redraw()}}
+ document.addEventListener('transitionrun',e=>{
+  if(e.propertyName==='transform'&&e.target.matches('.glassbtn,.modes'))follow(520)
+ });
  function redraw(){if(!scheduled)scheduled=requestAnimationFrame(paint)}
  const reduced=window.matchMedia('(prefers-reduced-motion: reduce)').matches;
  function reset(){
@@ -1977,7 +2642,11 @@ const light=(()=>{
  document.addEventListener('visibilitychange',resize);
  if(window.ResizeObserver)new ResizeObserver(resize).observe(document.querySelector('main'));
  canvas.addEventListener('webglcontextlost',()=>{fallback();resize()});
- function adjust(level,amount){
+ function adjust(level,amount,depth=100,glint=100,angle=48){
+  inclination=Math.tan(Math.max(0,Math.min(55,angle))*Math.PI/180);
+  const thickness=Math.max(.2,Math.min(1.8,depth/100)),brightness=Math.max(0,Math.min(1.6,glint/100));
+  forms=profiles.map(([w,h,d,s])=>[w,h*thickness,d,s*brightness]);
+  document.documentElement.style.setProperty('--glint',brightness);
   shade=level/100;strength=Number.isFinite(amount)?Math.min(1.6,Math.max(0,amount/100)):1;
   document.documentElement.style.setProperty('--shade',shade);redraw()
  }
@@ -1986,7 +2655,43 @@ const light=(()=>{
   if(picture!==defaultArt)board=null;picture=defaultArt;resize()
  }
  let demoArt=null;
- function clearDemo(){demoArt=null;wallVersion++;demoPan.x=demoPan.y=0}
+ // Demo-only calibration wallpaper. The source lines are drawn perfectly straight.
+ let checkMode=false,checkKey='';
+ function calibration(){
+  const pad=demoPan.limit,w=innerWidth+2*pad,h=innerHeight+2*pad;
+  const first=$('drives').querySelector('.disk');
+  const cy=first?first.getBoundingClientRect().top+scroll.scrollTop+first.offsetHeight*.57:180;
+  const key=[w,h,cy].join();
+  if(picture&&checkKey===key)return;
+  checkKey=key;
+  const a=document.createElement('canvas');a.width=w;a.height=h;
+  const c=a.getContext('2d');
+  const g=c.createLinearGradient(0,0,0,h);
+  g.addColorStop(0,'#13224f');g.addColorStop(.26,'#5184b0');g.addColorStop(.58,'#172a51');g.addColorStop(1,'#050f29');
+  c.fillStyle=g;c.fillRect(0,0,w,h);
+  for(let n=0;n<920;n++){
+   c.fillStyle='rgba(225,244,255,'+(.15+.65*Math.sin(n)**2)+')';
+   c.fillRect((n*311.67)%w,((n*33.16)**1.37)%h,1.3,1.3)
+  }
+  for(let x=pad+innerWidth*.45;x<w;x+=255){c.fillStyle='#92dcff96';c.fillRect(x,0,4,h)}
+  for(let y=pad+cy;y<h;y+=184){
+   c.fillStyle='#09203b';c.fillRect(0,y-13,w,26);
+   c.fillStyle='#fff0c7';c.fillRect(0,y-13,w,4);
+   c.fillStyle='#79deff';c.fillRect(0,y+14,w,2)
+  }
+  picture=a;board=null
+ }
+ function testLines(on){
+  checkMode=on;checkKey='';demoPan.x=demoPan.y=0;
+  if($('demoLines'))$('demoLines').setAttribute('aria-pressed',String(on));
+  if(on){calibration();resize()}
+  else if(demoArt){picture=demoArt;board=null;resize()}
+  else useDefault()
+ }
+
+ function clearDemo(){demoArt=null;checkMode=false;checkKey='';
+  if($('demoLines'))$('demoLines').setAttribute('aria-pressed','false');
+  wallVersion++;demoPan.x=demoPan.y=0}
  // In the offline demo the user can move the viewport without moving the browser.
  if(!NATIVE&&location.protocol==='file:'){
   const grab=$('grab'),limit=demoPan.limit;
@@ -2012,11 +2717,12 @@ const light=(()=>{
   try{
    await new Promise((ok,fail)=>{img.onload=ok;img.onerror=fail;img.src=url});
    if(v!==wallVersion)return;
-   demoArt=picture=img;board=null;resize()
+   demoArt=img;testLines(false)
   }finally{URL.revokeObjectURL(url)}
  }
  function load(cfg){
-  adjust(cfg.shade,cfg.bend);const v=++wallVersion;
+  adjust(cfg.shade,cfg.bend,cfg.depth,cfg.glint,cfg.angle);const v=++wallVersion;
+  if(!LIVE&&checkMode){resize();return}
   if(!LIVE&&demoArt){picture=demoArt;resize();return}
   if(!LIVE||!cfg.wall){useDefault();return}
   const img=new Image();
@@ -2025,7 +2731,7 @@ const light=(()=>{
   img.src='./wall?v='+v
  }
  init();
- return {load,adjust,redraw,demoImage,clearDemo,renderer:()=>gl?'WebGL':'Canvas 2D',hasWall:()=>picture!==defaultArt}
+ return {load,adjust,redraw,follow,demoImage,testLines,clearDemo,renderer:()=>gl?'WebGL':'Canvas 2D',hasWall:()=>picture!==defaultArt}
 })();
 
 const LIVE=location.protocol==='http:'&&location.hostname==='127.0.0.1'&&location.pathname.startsWith('/glass/');
@@ -2058,18 +2764,18 @@ function demoModel(){
  const c='C:'+slash+'Games',d='D:'+slash+'Games',y='D:'+slash+'NY_games',e='E:'+slash+'Games';
  const examples=[
   ['Hogwarts Legacy',92.69,c,d,'Hogwarts Legacy Complete'],
-  ['Call of Duty: Modern Warfare',72.91,y,y,'Call.of.Duty.Modern.Warfare.4.Campaign'],
-  ['Cyberpunk 2077',85.23,c,c,'Cyberpunk 2077'],
-  ['Red Dead Redemption 2',119.57,e,e,'Red Dead Redemption 2'],
-  ['Forza Horizon 5',132.46,d,c,'Forza Horizon 5']
+  ['Call of Duty: Modern Warfare',25.12,y,y,'Call.of.Duty.Modern.Warfare.4.Campaign'],
+  ['Cyberpunk 2077',30.39,c,c,'Cyberpunk 2077'],
+  ['Red Dead Redemption 2',150.22,e,e,'Red Dead Redemption 2'],
+  ['Forza Horizon 5',28.42,d,c,'Forza Horizon 5']
  ];
  const games=examples.map(([name,size,orig,real,f],art)=>({
-  name,art,size:size*GB,home:orig+slash+f,path:real+slash+f,drive:real.slice(0,2),
+  name,art,demoBytes:size*GB,home:orig+slash+f,path:real+slash+f,drive:real.slice(0,2),
   link:orig!==real,kind:orig===real?'Папка':'Junction',key:String(art),
   dest:(orig===real?(real===c?d:c):orig)+slash+f,target:orig!==real?orig.slice(0,2):real===c?'D:':'C:'
  }));
  return {cfg:{ssd:c,hdd:d,extra:[y,e],threads:2,full:true,wall:false,shade:32,bend:100},games,
-  drives:[{role:'SSD',id:'C:',free:128.35*GB,total:500*GB,root:c},{role:'HDD',id:'D:',free:847.62*GB,total:2000*GB,root:d},{role:'Диск',id:'E:',free:614.25*GB,total:880.58*GB,root:e}],warnings:[]}
+  drives:[{role:'SSD',id:'C:',free:50.77*GB,total:500*GB,root:c},{role:'HDD',id:'D:',free:31.7*GB,total:2000*GB,root:d},{role:'Диск',id:'E:',free:46.5*GB,total:880.58*GB,root:e}],warnings:[]}
 }
 // Adapt the supplied button-wrap / button / face / button-shadow to dynamic controls.
 // The original button keeps its ID, semantics, keyboard focus and click handlers.
@@ -2105,7 +2811,7 @@ function diskCards(){
    '<svg width="86" height="86" viewBox="0 0 86 86" fill="none" aria-hidden="true"><circle cx="43" cy="43" r="39" stroke="currentColor" opacity=".16"/>'+
    '<circle class="arc" cx="43" cy="43" r="39" transform="rotate(-90 43 43)" stroke="currentColor" stroke-linecap="round" stroke-dasharray="'+(fraction*245.044)+' 246" opacity="'+(fraction?1:0)+'"/></svg>'+
    '<strong>'+Math.round(fraction*100)+'<small>%</small></strong><span>занято</span></div></div></article>'
- }).join('')
+ }).join('');volumes()
 }
 function placePill(){
  const bar=$('filters'),pill=bar.querySelector('.selected');
@@ -2121,7 +2827,7 @@ function placePill(){
 }
 if(window.ResizeObserver)new ResizeObserver(placePill).observe($('filters'));
 window.addEventListener('resize',placePill);
-function draw(){
+function draw(animate=true){
  const query=$('q').value.trim().toLowerCase();
  const keys=['*',...new Set(data.drives.map(d=>d.id))];
  if(!keys.includes(filter))filter='*';
@@ -2129,15 +2835,16 @@ function draw(){
  placePill();
  const rows=data.games.map((x,i)=>[x,i]).filter(([g])=>(filter==='*'||filter===g.drive)&&[g.name,g.home,g.path].join(' ').toLowerCase().includes(query));
  $('count').textContent=rows.length;
+ $('library').classList.toggle('compactSizes',!rows.some(([g])=>g.size!=null));
  const columns='<div class="grid labels"><span>Игра</span><span>Размер</span><span>Где файлы</span><span>Действие</span></div>';
  $('library').innerHTML=columns+rows.map(([g,i])=>{
   const bad=g.error||g.blocked,toSSD=role(g.target)==='SSD';
   const where=g.error?'Проверить':role(g.drive)==='Диск'?g.drive:role(g.drive)+' · '+g.drive;
   const text=bad?'Проверить':'На '+label(g.target);
-  const cell=g.size!=null?fmt(g.size):g.error?'—':'<button class="bare" data-size="'+i+'" title="Подсчитать размер">'+(g.measuring?'Подсчёт…':'Размер')+'</button>';
+  const cell=g.size!=null?fmt(g.size):'<span class="unknown" title="Размер появится при выборе переноса">—</span>';
   return '<div class="grid row"><div class="game">'+art(g)+'<button class="gameText" data-info="'+i+'" title="'+esc(g.home)+'"><span class="name">'+esc(g.name)+'</span><span class="path">'+icon(g.link?'link':'folder',14)+'<span>'+esc(g.home)+'</span></span></button></div><span class="size" id="size'+i+'">'+cell+'</span><span class="where"><span class="tag '+(g.error?'fail':role(g.drive)==='HDD'?'hdd':'')+'">'+esc(where)+'</span></span><button class="glassbtn move '+(bad?'':toSSD?'up':'down')+'" data-move="'+i+'" aria-label="'+esc(text+' · '+g.name)+'" '+(active()||pending||data.pending?'disabled':'')+'><span>'+esc(text)+'</span>'+icon(bad?'right':toSSD?'up':'down')+'</button></div>'
  }).join('')+(rows.length?'':'<div class="empty"><strong>'+(data.games.length?'Ничего не найдено':'Здесь появятся твои игры')+'</strong>'+(data.games.length?'Измени запрос или фильтр.':'Добавь папку с играми или укажи диски в настройках.')+'</div>');
- dressButtons($('library'));
+ dressButtons($('library'));updateRows(animate);
  light.redraw()
 }
 function hold(flag){
@@ -2145,21 +2852,25 @@ function hold(flag){
  for(const id of ['refresh','add','settings'])$(id).disabled=!!(active()||flag);
  document.querySelectorAll('[data-move]').forEach(x=>x.disabled=!!(active()||flag||data.pending))
 }
-async function sizeOf(g){
- if(g.measuring||!LIVE||g.error||g.size!=null||active())return;
- g.measuring=true;
- const slot=()=>$('size'+data.games.indexOf(g));
- if(slot())slot().textContent='Подсчёт…';
- try{
-  const result=await call('size',{key:g.key});
-  g.size=result.size;
-  if(slot())slot().textContent=fmt(g.size)
- }catch(e){if(slot()){slot().textContent='—';slot().title=e.message}g.reason=e.message}
- finally{g.measuring=false}
+// No background inventory. The planner requests an estimate only for an explicitly selected row.
+async function measureSelection(game){
+ if(game.size!=null)return;
+ if(!game.reading){
+  game.reason='';
+  game.reading=(async()=>{
+   try{
+    const r=LIVE?await call('size',{key:game.key}):await Promise.resolve({size:game.demoBytes,reserve:reserve(game)});
+    game.size=r.size;game.reserve=r.reserve;
+    if(data.games.includes(game))draw(false)
+   }catch(e){game.reason=e.message}
+   finally{game.reading=null}
+  })()
+ }
+ await game.reading
 }
 function apply(model){
  data=model;
- const v=++revision;
+ ++revision;
  diskCards();draw();light.load(model.cfg);
  notice((model.warnings||[]).join('\n'));
  if(model.pending){
@@ -2167,87 +2878,469 @@ function apply(model){
   $('notice').insertAdjacentHTML('beforeend',' '+action('Открыть журнал','id="review"'));
   dressButtons($('notice'));$('review').onclick=review
  }
- if(LIVE&&!model.pending)setTimeout(async()=>{
-  for(const g of data.games){
-   if(v!==revision||active())return;
-   if(g.size==null&&!g.error)await sizeOf(g)
-  }
- },600)
+
 }
 async function refresh(){
  if(pending||active())return;
- hold(true);
+ hold(true);$('refresh').classList.add('working');
  try{
   if(LIVE){
    const current=await call('status');
    if(current.id&&!current.done){showJob(current);watch();return}
+   for(const [k,v] of covers)if(!v.src)covers.delete(k);
    const r=await call('scan');apply(r);if(current.id&&current.done&&!$('progress').hidden)showJob(current)
   }else{
    $('progress').hidden=true;lastTask=null;filter='*';$('q').value='';light.clearDemo();apply(demoModel())
   }
  }catch(e){complain(e)}
- finally{hold(false)}
+ finally{hold(false);$('refresh').classList.remove('working')}
 }
 function dismiss(){
  if(closing)closing();closing=null;seq++;$('dlg').close()
 }
 function modal(title,html){
- seq++;$('title').textContent=title;$('details').innerHTML=html;dressButtons($('details'));
+ $('dlg').classList.remove('planning');$('dlg').classList.toggle('settings',title==='Настройки');seq++;$('title').textContent=title;$('details').innerHTML=html;dressButtons($('details'));
  $('buttons').textContent='';setError('');
- if(!$('dlg').open)$('dlg').showModal();$('dlg').scrollTop=0;light.redraw();return seq
+ if(!$('dlg').open)$('dlg').showModal();$('title').tabIndex=-1;$('title').focus({preventScroll:true});$('dlg').scrollTop=0;light.redraw();return seq
 }
 function btn(name,fn,cl=''){
  const e=document.createElement('button');e.textContent=name;e.className='glassbtn '+cl;
  e.onclick=async()=>{try{await fn()}catch(err){complain(err)}};$('buttons').appendChild(e);glassButton(e);return e
 }
 function info(g){
- modal('Расположение игры',card(g)+'<div class="box">'+pair('Тип',g.kind)+pair('Путь для ярлыков',g.home)+(g.aliases||[]).map(x=>pair('Ещё одна ссылка',x)).join('')+pair('Где лежат файлы',g.path)+pair('Размер',fmt(g.size))+'</div><p>'+(g.link?'Значок цепочки показывает ссылку на папку игры.':'Игра находится по исходному пути.')+'</p>');
- setError(g.error||g.blocked||g.reason||'');
+ modal('Расположение игры',card(g)+'<div class="box">'+pair('Тип',g.kind)+pair('Путь для ярлыков',g.home)+(g.aliases||[]).map(x=>pair('Ещё одна ссылка',x)).join('')+pair('Где лежат файлы',g.path)+pair('Размер',g.size==null?'При выборе переноса':fmt(g.size))+'</div><p>'+(g.link?'Значок цепочки показывает ссылку на папку игры.':'Игра находится по исходному пути.')+'</p>');
+ setError(g.error||g.blocked||g.reason||'');if(!g.error)coverTools(g);
  btn('Закрыть',dismiss);
  if(!g.error&&!g.blocked&&!active()&&!data.pending)btn('На '+label(g.target),()=>prepare(g),'primary')
 }
 function review(){
  const j=data.pending;
  modal('Проверь незавершённый перенос','<p>'+esc(j.name+' · '+j.date)+'<br>'+esc(j.step)+'</p><div class="box">'+
-  [['home','Исходный путь'],['src','Прежние файлы'],['dest','Назначение'],['old','Старая копия'],['link','Временная ссылка'],['stage','Временная копия']].filter(([k],i,a)=>a.findIndex(([other])=>j[k]===j[other])===i)
+  [['home','Исходный путь'],['src','Прежние файлы'],['dest','Назначение'],['old','Старая копия'],['link','Временная ссылка'],['stage','Временная копия'],['newlink','Новая временная ссылка']].filter(([k],i,a)=>j[k]&&a.findIndex(([other])=>j[k]===j[other])===i)
   .map(([k,t])=>pair(t+(j.present.includes(k)?' · есть':' · отсутствует'),j[k])).join('')+'</div><p>Проверь папки в Проводнике. Сохрани обе копии, пока не убедишься, что все файлы доступны по исходному пути. Архивация только убирает предупреждение.</p><label class="check"><input type="checkbox" id="checked">Я проверил папки и восстановил рабочий путь.</label>');
  btn('Назад',dismiss);
  const ack=btn('В архив',async()=>{const r=await call('ack',{id:j.id,checked:$('checked').checked});dismiss();$('progress').hidden=true;apply(r)},'primary');
  ack.disabled=true;$('checked').onchange=e=>ack.disabled=!e.target.checked
 }
-async function prepare(g){
+const reserve=g=>g.reserve||GB/4;
+const driveFor=id=>data.drives.find(d=>d.id===id);
+const driveName=d=>d.role==='Диск'?d.id:d.role+' '+d.id;
+const need=(g,d)=>Math.max(0,g.size+reserve(g)-d.free);
+const reducedMotion=matchMedia('(prefers-reduced-motion: reduce)').matches;
+function routes(g){
+ if(g.targets)return g.targets;
+ return data.drives.filter(d=>(d.role==='SSD')!==(role(g.drive)==='SSD')).map(d=>{
+  const back=g.link&&g.home.slice(0,2)===d.id;
+  return {id:d.id,back,dest:back?g.home:d.root+slash+g.home.split(slash).pop()}
+ })
+}
+function estimate(g,i){
+ const b=document.querySelector('[data-move="'+i+'"]'),d=driveFor(g.target);
+ if(!b||!d||g.error||g.blocked||g.size==null)return;
+ const miss=need(g,d);
+ b.classList.toggle('tight',!!miss);b.parentElement.classList.toggle('tightSlot',!!miss);
+ b.title=miss?'Не хватает '+fmt(miss)+' с запасом. '+(d.role==='SSD'?'Выбрать игры для освобождения места':'Выбрать диск'):'Останется '+fmt(d.free-g.size)+' на '+d.id;
+ b.setAttribute('aria-description',b.title);
+ const tag=b.querySelector('.shortfall');
+ if(tag)tag.remove();
+ if(miss)b.insertAdjacentHTML('beforeend','<small class="shortfall">Нужно ещё '+esc(fmt(miss))+'</small>')
+}
+// Search placements, preferring fewer games and smaller excess. A limited search
+// never claims that no plan exists unless the search was exhaustive.
+function distribute(items,disks,gap){
+ const capacity=new Map(disks.map(d=>[d.id,d.free])),margins=new Map();
+ const candidates=items.filter(a=>a.g.size>0&&a.options.some(t=>a.g.size+reserve(a.g)<=capacity.get(t.id))).sort((a,b)=>b.g.size-a.g.size);
+ const tail=Array(candidates.length+1).fill(0);
+ for(let i=candidates.length-1;i>=0;i--)tail[i]=tail[i+1]+candidates[i].g.size;
+ let best=null,visited=0,limited=candidates.length>200;
+ const path=[],used=new Set();
+ function find(i,sum){
+  if(++visited>60000){limited=true;return}
+  if(sum>=gap){
+   if(!best||path.length<best.list.length||(path.length===best.list.length&&sum<best.sum))best={list:path.slice(),sum};
+   return
+  }
+  if(i>=candidates.length||i>=200||sum+tail[i]<gap||best&&path.length>=best.list.length)return;
+  const a=candidates[i];
+  for(const t of a.options){
+   const f=capacity.get(t.id),key=t.dest.toLowerCase();
+   const prev=margins.get(t.id)||0,extra=Math.max(0,reserve(a.g)-prev);
+   if(f<a.g.size+extra||used.has(key))continue;
+   margins.set(t.id,prev+extra);capacity.set(t.id,f-a.g.size-extra);used.add(key);path.push([a.g.key,t.id]);
+   find(i+1,sum+a.g.size);
+   margins.set(t.id,prev);capacity.set(t.id,f);used.delete(key);path.pop();
+   if(visited>60000)break
+  }
+  find(i+1,sum)
+ }
+ if(disks.reduce((n,d)=>n+d.free,0)<gap)return {best:null,limited:false};
+ find(0,0);return {best,limited}
+}
+function selector(opts,id,name){
+ return '<select aria-label="'+esc(name)+'">'+opts.map(t=>'<option value="'+esc(t.id)+'" '+(t.id===id?'selected':'')+'>'+esc(driveName(driveFor(t.id)))+'</option>').join('')+'</select>'
+}
+const confirmation=()=>LIVE?'<label class="check"><input type="checkbox" id="agree"><span>Игры и лаунчеры закрыты. После проверки каждой копии удалить прежние файлы без корзины.</span></label>':'<p class="good">Демо · Файлы на компьютере не изменятся.</p>';
+function startButton(p,steps){
+ const go=btn(LIVE?(steps.length>1?'Начать очередь':'Перенести'):'Начать демо',async()=>{
+  if(active()||pending)return;
+  go.disabled=true;hold(true);
+  try{
+   if(LIVE){
+    const j=await call('start',{ticket:p.ticket,agreed:$('agree').checked});
+    dismiss();showJob(j);watch()
+   }else{dismiss();simulate(steps)}
+   $('progress').scrollIntoView({block:'nearest',behavior:reducedMotion?'auto':'smooth'})
+  }finally{hold(false)}
+ },'primary');
+ if(LIVE){go.disabled=true;$('agree').onchange=e=>go.disabled=!e.target.checked}
+}
+async function prepare(g,target=g.target){
+ if(active()||pending)return;
  if(g.error||g.blocked)return info(g);
- const back=g.link;
- const id=modal((back?'Вернуть на ':'Перенести на ')+label(g.target)+'?',card(g)+'<p>Проверяем состав папки и свободное место…</p>');
+ const opts=routes(g),route=opts.find(t=>t.id===target),disk=driveFor(target);
+ if(!route||!disk)return info(g);
+ const back=route.back;
+ const id=modal((back?'Вернуть на ':'Перенести на ')+driveName(disk)+'?',card(g)+'<p>Считаем размер этой игры и проверяем место…</p>');
  btn('Отмена',dismiss);
  try{
-  const p=LIVE?await call('prepare',{key:g.key}):{size:g.size,dest:g.dest,source:g.path,free:data.drives.find(d=>d.id===g.target).free,reserve:256*1048576};
+  const p=LIVE?await call('prepare',{key:g.key,target}):{size:g.demoBytes,dest:route.dest,source:g.path,free:disk.free,reserve:reserve(g)};
   if(id!==seq)return;
-  g.size=p.size;
+  g.size=p.size;g.reserve=p.reserve;disk.free=p.free;
+  if(p.spaces)for(const d of data.drives)if(d.id in p.spaces)d.free=p.spaces[d.id];
+  diskCards();draw();
   const left=p.free-p.size,ok=left>=p.reserve;
-  $('details').innerHTML=card(g)+'<div class="box">'+pair('Сейчас · '+fmt(g.size),p.source)+pair('После переноса',p.dest)+pair('Свободное место · '+g.target,ok?fmt(p.free)+' → '+fmt(left):'Не хватает '+fmt(p.reserve-left)+' с учётом запаса')+'</div>'+
-    '<p>'+(back?'Когда копия пройдёт проверку, GameShift заменит ссылку обычной папкой. Обратная ссылка не появится.':'На месте исходной папки останется одна ссылка Junction. Ярлыки сохранят прежний путь.')+'</p>'+
-    '<p class="small">Robocopy · '+cfg().threads+' пот. · '+(cfg().full?'SHA-256':'Быстрая сверка по именам, размеру и времени')+'</p>'+
-    (ok?(LIVE?'<label class="check"><input id="agree" type="checkbox"><span>Игра и лаунчер закрыты. После проверки и переключения пути удалить старую копию без корзины.</span></label>':'<p class="good">Демо · Файлы на компьютере не изменятся.</p>'):'<p class="warning">Сначала освободи место на целевом диске.</p>');
-  if(!ok)return;
-  const run=btn(LIVE?(back?'Вернуть':'Перенести'):'Начать демо',async()=>{
-   run.disabled=true;
-   hold(true);
-   try{
-    if(LIVE){
-     const result=await call('start',{key:g.key,ticket:p.ticket,agreed:$('agree').checked});
-     dismiss();showJob(result);watch()
-    }else{dismiss();simulate(g)}
-    $('progress').scrollIntoView({block:'nearest',behavior:'smooth'})
-   }finally{hold(false)}
-  },'primary');
-  if(LIVE){
-   run.disabled=true;$('agree').onchange=e=>run.disabled=!e.target.checked
-  }
+  if(!ok&&disk.role==='SSD')return await planner(g,p);
+  const alt=opts.filter(t=>!need(g,driveFor(t.id)));
+  $('details').innerHTML=card(g)+(opts.length>1?'<div class="pair"><span>Целевой диск</span>'+selector(opts,target,'Целевой диск')+'</div>':'')+
+   '<div class="box">'+pair('Сейчас · '+fmt(g.size),p.source)+pair('После переноса',p.dest)+pair('Свободное место · '+target,ok?fmt(p.free)+' → '+fmt(left):'Не хватает '+fmt(p.reserve-left)+' с учётом запаса')+'</div>'+
+   (ok?'<p>'+ (back?'Исходная папка займёт место ссылки.':g.link?'Ссылка по исходному пути будет вести прямо в новую папку.':'По прежнему пути останется точка соединения.')+'</p><p class="small">Robocopy · '+cfg().threads+' пот. · '+(cfg().full?'SHA-256':'Быстрая сверка по именам, размеру и времени')+'</p>'+confirmation():
+   '<p class="warning">'+(alt.length?'Игра поместится на '+alt.map(t=>esc(t.id)).join(', ')+'. Выбери другой диск.':'Ни на одном доступном диске игра целиком не помещается. Освободи место вручную или добавь библиотеку.')+'</p>');
+  const sel=$('details').querySelector('select');if(sel)sel.onchange=()=>prepare(g,sel.value);
+  if(ok)startButton(p,[{g,target,dest:p.dest}])
  }catch(e){if(id===seq){$('details').innerHTML=card(g);setError(e.message)}}
+}
+async function planner(g,p,prior){
+ const ssd=driveFor(g.target),disks=data.drives.filter(d=>d.id!==ssd.id);
+ const gap=p.size+p.reserve-p.free;
+ const id=modal('Освободить место на SSD','');
+ $('dlg').classList.add('planning');btn('Отмена',dismiss);
+ const candidates=data.games.filter(a=>a.drive===ssd.id&&!a.error&&!a.blocked);
+ const list=candidates.map(a=>({g:a,options:routes(a).filter(t=>disks.some(d=>d.id===t.id)).sort((x,y)=>Number(y.back)-Number(x.back))}));
+ const available=disks.reduce((n,d)=>n+d.free,0);
+ let best=null,limited=false;
+ function suggestKnown(){({best,limited}=distribute(list.filter(a=>a.g.size>0),disks,gap))}
+ suggestKnown();
+ const checked=new Map(prior||[]);
+ const selected=list.map(a=>checked.get(a.g.key)||a.options.find(t=>a.g.size&&need(a.g,driveFor(t.id))===0)?.id||a.options[0]?.id);
+ $('details').innerHTML='<div class="incoming">'+art(g)+'<div><strong>'+esc(g.name)+'</strong><small>'+fmt(p.size)+' · '+esc(g.drive)+' → '+esc(ssd.id)+'</small></div><div class="gap"><small>Нужно освободить</small><b>'+fmt(gap)+'</b></div></div>'+
+  '<div class="budgets" id="budgets"></div><div class="spread planHead"><b>Какие игры перенести с SSD?</b><button class="bare" id="suggest" title="Предложить вариант из игр с известным размером" hidden>Подобрать</button></div>'+
+  '<div class="choices">'+list.map(({g:a,options},i)=>{
+   return '<div class="candidate"><label><input type="checkbox" data-choice="'+i+'">'+art(a)+'<span><b title="'+esc(a.path)+'">'+esc(a.name)+'</b><small class="measure"></small></span></label>'+selector(options,selected[i],'Диск для '+a.name)+'</div>'
+  }).join('')+'</div><div id="advice" aria-live="polite"></div><div class="small">Сейчас на SSD свободно '+fmt(p.free)+'. Запас для установки · '+fmt(p.reserve)+'. Каждая игра переносится целиком.</div>';
+ let ready=[];
+ let validating=false;
+ const go=btn('Проверить план',async()=>{
+  if(!ready.length||go.disabled)return;
+  const steps=ready.concat([{g,target:ssd.id,dest:p.dest}]);
+  go.disabled=true;hold(true);
+  validating=true;const frozen=Array.from(checked);
+  const inputs=[...$('details').querySelectorAll('input:not(:disabled),select:not(:disabled),button:not(:disabled)')];
+  inputs.forEach(b=>b.disabled=true);
+  try{
+   setError('');
+   const result=LIVE?await call('queue',{moves:steps.map(s=>({key:s.g.key,target:s.target}))}):{steps:steps.map(s=>({source:s.g.path,dest:s.dest,size:s.g.size,target:s.target}))};
+   if(id!==seq)return;
+   modal('Подтвердить очередь','<p>Сначала освободим место, затем перенесём '+esc(g.name)+' на SSD.</p><div class="box">'+result.steps.map((x,i)=>'<div class="step"><b>'+(i+1)+'</b><div><strong>'+esc(steps[i].g.name)+'</strong><small>'+esc(x.source)+' → '+esc(x.dest)+'</small></div><span>'+fmt(x.size)+'</span></div>').join('')+'</div><p class="small">При отмене или ошибке очередь остановится. Уже перенесённые игры останутся на новых дисках.</p>'+confirmation());
+   $('dlg').classList.add('planning');
+   btn('Назад',()=>planner(g,p,frozen));startButton(result,steps)
+  }finally{
+   validating=false;hold(false);inputs.forEach(b=>b.disabled=false);go.disabled=false
+  }
+ },'primary');
+ let settings;
+ if(LIVE){
+  settings=btn('Настроить диски',options);$('buttons').insertBefore(settings.parentElement,go.parentElement)
+ }
+ const rows=[...$('details').querySelectorAll('.candidate')];
+ function update(){
+  if(validating)return;
+  setError('');
+  let freed=0,conflict=false,waiting=false;
+  const unknown=list.some(a=>a.g.size==null);
+  const impossible=available<gap||(!unknown&&!best&&!limited);
+  if(settings)settings.parentElement.hidden=!impossible;
+  $('suggest').hidden=!best;
+  const left=new Map(disks.map(d=>[d.id,d.free])),paths=new Set(),margins=new Map(),moves=[];
+  rows.forEach((row,i)=>{
+   const {g:a,options}=list[i],target=selected[i],t=options.find(o=>o.id===target);
+   const box=row.querySelector('input'),sel=row.querySelector('select');
+   const fit=a.size==null||a.size>0&&options.some(o=>need(a,driveFor(o.id))===0);
+   box.disabled=!fit||!options.length||available<gap;
+   if(box.disabled)checked.delete(a.key);
+   const on=checked.has(a.key);
+   row.classList.toggle('picked',on);box.checked=on;
+   sel.disabled=box.disabled||options.length<2;
+   const desc=row.querySelector('.measure');
+   desc.textContent=a.reading?'Считаем…':a.size==null?(a.reason?'Ошибка · отметить для повтора':'Размер при выборе'):fmt(a.size)+(fit?'':a.size?' · Не помещается целиком':' · Пустая папка');
+   desc.title=a.reason||'';
+   if(!on||!t)return;
+   if(a.size==null){waiting=true;return}
+   if(paths.has(t.dest.toLowerCase()))conflict=true;
+   paths.add(t.dest.toLowerCase());
+   const prev=margins.get(target)||0,extra=Math.max(0,reserve(a)-prev);
+   margins.set(target,prev+extra);
+   freed+=a.size;left.set(target,left.get(target)-a.size-extra);
+   moves.push({g:a,target,dest:t.dest})
+  });
+  const missing=Math.max(0,gap-freed);
+  const over=disks.filter(d=>left.get(d.id)<0);
+  $('budgets').innerHTML=disks.map(d=>'<div class="'+(left.get(d.id)<0?'over':'')+'"><small>'+esc(driveName(d))+' · '+(left.get(d.id)<0?'не хватает':'доступно с запасом')+'</small><b>'+fmt(Math.abs(left.get(d.id)))+'</b></div>').join('');
+  let message='';
+  if(impossible){
+   const sum=list.reduce((n,a)=>n+(a.g.size||0),0);
+   const why=available<gap?'На дисках хранения суммарно свободно '+fmt(available)+'.':sum<gap?'На SSD недостаточно доступных для переноса игр.':'Игры не помещаются целиком на доступных дисках с учётом запаса.';
+   message=why+' Освободи место вручную или добавь ещё один диск в настройках.'
+  }
+  else if(waiting)message='Считаем размер выбранных игр…';
+  else if(conflict)message='Две игры попадут в одну папку. Измени целевой диск.';
+  else if(over.length){
+   const d=over[0];
+   let suggestion='';
+   for(const a of moves.filter(x=>x.target===d.id)){
+    const alt=routes(a.g).find(t=>t.id!==d.id&&left.get(t.id)>=a.g.size+Math.max(0,reserve(a.g)-(margins.get(t.id)||0))&&!paths.has(t.dest.toLowerCase()));
+    if(alt){suggestion=' Для «'+a.g.name+'» выбери '+alt.id;break}
+   }
+   message='На '+d.id+' не хватает '+fmt(-left.get(d.id))+'.'+(suggestion||' Измени выбор или распредели игры по другим дискам.')
+  }else if(missing)message='Осталось освободить '+fmt(missing)+'.'+(limited&&!best?' Попробуй распределить игры вручную.':'');
+  if(unknown&&!waiting&&missing&&!over.length&&!impossible&&!conflict)message+=' Отметь игру, чтобы узнать её размер.';
+  ready=!waiting&&!impossible&&!conflict&&!over.length&&!missing?moves:[];
+  $('suggest').disabled=waiting;
+  go.disabled=!ready.length;
+  $('advice').className=ready.length?'good':'warning';
+  $('advice').textContent=ready.length?'Освободится '+fmt(freed)+' · После установки на SSD останется '+fmt(p.free+freed-p.size):message
+ }
+ rows.forEach((row,i)=>{
+  const box=row.querySelector('input'),sel=row.querySelector('select'),a=list[i].g;
+  box.onchange=async()=>{
+   if(!box.checked){checked.delete(a.key);update();return}
+   checked.set(a.key,sel.value);
+   if(a.size==null){
+    const read=measureSelection(a);
+    update();
+    await read;
+    if(id!==seq)return;
+    if(a.size==null)checked.delete(a.key);
+    else if(checked.has(a.key)&&need(a,driveFor(selected[i]))){
+     const fit=list[i].options.find(t=>!need(a,driveFor(t.id)));
+     if(fit){selected[i]=sel.value=fit.id;checked.set(a.key,fit.id)}
+    }
+    suggestKnown()
+   }
+   update();
+   if(a.reason&&a.size==null)setError(a.name+' · '+a.reason)
+  };
+  sel.onchange=()=>{selected[i]=sel.value;if(box.checked)checked.set(a.key,sel.value);update()}
+ });
+ $('suggest').onclick=()=>{
+  if(!best)return;checked.clear();
+  for(const [key,target] of best.list){
+   const i=list.findIndex(a=>a.g.key===key);checked.set(key,target);selected[i]=target;rows[i].querySelector('select').value=target
+  }
+  update()
+ };
+ hydrate();update()
+}
+function simulate(steps){
+ const job={id:Date.now(),phase:'Копирование',detail:'Демонстрация · Файлы не изменяются',percent:0,cancel:true,done:false,length:steps.length,completed:[]};
+ let i=0,start=performance.now();
+ function tick(){
+  const {g,target,dest}=steps[i],t=Math.min(1,(performance.now()-start)/2200);
+  Object.assign(job,{name:g.name,index:i+1,source:g.drive,target,phase:t<.74?'Копирование':'Проверка',percent:(i+t)/steps.length*100});
+  showJob({...job});
+  if(t<1)return;
+  const src=driveFor(g.drive),dst=driveFor(target);
+  src.free+=g.size;dst.free-=g.size;g.path=dest;g.drive=target;g.link=g.home!==dest;
+  g.kind=g.link?'Junction':'Папка';
+  const next=routes(g).find(t=>t.back)||routes(g)[0];g.target=next.id;g.dest=next.dest;
+  job.completed.push({name:g.name,dest});diskCards();draw();
+  if(++i<steps.length){start=performance.now();return}
+  clearInterval(sim);filter='*';showJob({...job,phase:'Демо завершено',detail:job.completed.map(x=>'✓ '+x.dest).join('\n'),ok:true,done:true})
+ }
+ tick();sim=setInterval(tick,85)
+}
+const palette=['#82d5ff','#77e8ce','#c5adff','#ffbf8c','#ff9fc6'];
+function accent(id){const index=data.drives.findIndex(d=>d.id===id);return palette[Math.max(0,index)%palette.length]}
+const covers=new Map();
+function art(g){
+ const found=covers.get(g.home);
+ if(found?.src)return '<div class="cover"><img alt="" src="'+esc(found.src)+'"></div>';
+ const built=fallbackArt(g);
+ if(!LIVE||g.error||!g.key)return built;
+ return built.replace('class="cover"','class="cover" data-cover="'+esc(g.key)+'"')
+}
+// A large library should not queue a shell icon lookup for every game at startup.
+const coverViewport=window.IntersectionObserver?new IntersectionObserver(entries=>{
+ for(const item of entries){
+  if(item.isIntersecting&&item.target.isConnected){
+   coverViewport.unobserve(item.target);readCover(item.target)
+  }
+ }
+},{rootMargin:'64px 0px'}):null;
+function hydrate(){
+ if(!LIVE||active())return;
+ if(coverViewport)coverViewport.disconnect();
+ for(const el of document.querySelectorAll('[data-cover]')){
+  if(coverViewport)coverViewport.observe(el);else readCover(el)
+ }
+}
+function readCover(el){
+ if(active())return;
+  const g=data.games.find(g=>g.key===el.dataset.cover);
+  if(!g||covers.has(g.home))return;
+  const request={};covers.set(g.home,request);
+  const image=new Image();
+  image.onload=()=>{
+   if(covers.get(g.home)!==request)return;
+   const src=image.src;covers.set(g.home,{src});
+   document.querySelectorAll('[data-cover]').forEach(node=>{
+    if(node.dataset.cover===g.key){node.removeAttribute('style');node.textContent='';node.appendChild(image.cloneNode());delete node.dataset.cover}
+   })
+  };
+  image.src='./art/'+encodeURIComponent(g.key)+'?v='+revision
+
+}
+function coverTools(g){
+ const el=document.createElement('div');el.className='coverTools';
+ $('details').appendChild(el);
+ function tool(name,fn){
+  const b=document.createElement('button');b.textContent=name;b.className='bare';el.appendChild(b);
+  b.onclick=async()=>{b.disabled=true;const id=seq;try{await fn()}catch(err){if(seq===id)setError(err.message)}finally{b.disabled=false}}
+ }
+ function painted(src){if(src)covers.set(g.home,{src});else covers.delete(g.home);draw();if(el.isConnected)info(g)}
+ const picker=document.createElement('input');picker.type='file';picker.accept='image/jpeg,image/png,image/webp';picker.hidden=true;el.appendChild(picker);
+ tool('Своя обложка',()=>picker.click());
+ picker.onchange=async()=>{
+  const f=picker.files[0];if(!f)return;
+  try{
+   if(f.size>20*1024*1024||!['image/png','image/jpeg','image/webp'].includes(f.type))throw Error('Выбери PNG, JPEG или WebP до 20 МБ.');
+   const im=await createImageBitmap(f),cv=document.createElement('canvas');
+   cv.width=520;cv.height=312;
+   const scale=Math.max(cv.width/im.width,cv.height/im.height);
+   cv.getContext('2d').drawImage(im,(520-im.width*scale)/2,(312-im.height*scale)/2,im.width*scale,im.height*scale);im.close();
+   const src=cv.toDataURL('image/jpeg',.91);
+   if(LIVE)await call('cover',{key:g.key,image:src.split(',')[1]});painted(src)
+  }catch(err){setError(err.message)}
+ };
+ if(LIVE)tool('Из SteamGridDB',async()=>{
+  if(!confirm('Отправить название «'+g.name+'» в SteamGridDB и заменить обложку первым совпадением? Нужен ключ STEAMGRIDDB_API_KEY.'))return;
+  const r=await call('online',{key:g.key});painted('./art/'+g.key+'?t='+Date.now());toast('Обложка · '+r.title)
+ });
+ tool('Сбросить обложку',async()=>{if(LIVE)await call('reset-art',{key:g.key});painted(null)});
+ hydrate()
+}
+function chooseDisk(id){
+ if(active()||pending)return;
+ filter=id;draw();document.querySelectorAll('.disk').forEach(el=>el.setAttribute('aria-pressed',el.dataset.disk===filter?'true':'false'))
+}
+function controls(){
+ const disks=$('drives'),bar=$('filters');
+ function select(el){if(el)chooseDisk(el.dataset.disk===filter?'*':el.dataset.disk)}
+ disks.onclick=e=>select(e.target.closest('.disk'));
+ disks.onkeydown=e=>{if(['Enter',' '].includes(e.key)){e.preventDefault();select(e.target.closest('.disk'))}};
+ $('library').addEventListener('contextmenu',e=>{
+  const row=e.target.closest('.row');if(!row||pending||active())return;
+  e.preventDefault();info(data.games[+row.querySelector('[data-info]').dataset.info])
+ });
+ let drag=null,skip=false;
+ bar.onpointerdown=e=>{
+  const b=e.target.closest('[data-which]');if(!b||e.button!==0)return;
+  skip=false;drag={start:e.clientX,x:b.offsetLeft,w:b.offsetWidth,index:e.pointerId};
+ };
+ bar.onpointermove=e=>{
+  if(!drag||drag.index!==e.pointerId)return;
+  const delta=e.clientX-drag.start;
+  if(!skip&&Math.abs(delta)<4)return;
+  skip=true;bar.setPointerCapture(e.pointerId);bar.classList.add('dragging');
+  bar.style.setProperty('--pillX',Math.max(4,Math.min(bar.clientWidth-drag.w-4,drag.x+delta))+'px');
+  bar.style.setProperty('--pillW',drag.w+'px');light.redraw()
+ };
+ bar.onpointerup=e=>{
+  if(!drag)return;
+  drag=null;bar.classList.remove('dragging');
+  if(!skip)return;
+  const distance=b=>{const r=b.getBoundingClientRect();return Math.abs(e.clientX-r.left-r.width/2)};
+  const near=[...bar.children].sort((a,b)=>distance(a)-distance(b))[0];chooseDisk(near.dataset.which);placePill()
+ };
+ bar.onpointercancel=()=>{drag=null;skip=false;bar.classList.remove('dragging');placePill()};
+ bar.onclick=e=>{if(skip&&e.detail){skip=false;return}const el=e.target.closest('button');if(el)chooseDisk(el.dataset.which)};
+ window.addEventListener('keydown',e=>{if(e.key==='Escape'&&!$('dlg').open&&$('q').value){$('q').value='';draw()}});
+ document.addEventListener('pointermove',e=>{
+  if(reducedMotion)return;
+  const wrap=e.target.closest('.button-wrap');
+  if(!wrap)return;
+  const r=wrap.getBoundingClientRect();
+  wrap.style.setProperty('--pull',Math.round((e.clientX-r.left-r.width/2)*.045)+'px')
+ },{passive:true})
+}
+const oldArc=new Map();
+function volumes(){
+ const cards=[...$('drives').querySelectorAll('article')];
+ cards.forEach((card,i)=>{
+  const d=data.drives[i];
+  card.dataset.disk=d.id;card.dataset.tone=String(i%palette.length);card.setAttribute('role','button');card.tabIndex=0;
+  card.setAttribute('aria-pressed',String(filter===d.id));card.style.setProperty('--c',accent(d.id));
+  const path=card.querySelector('.pathLabel');
+  card.querySelector('.volume').firstElementChild.after(path);
+  const arc=card.querySelector('.arc'),end=arc.getAttribute('stroke-dasharray'),start=oldArc.get(d.id)||'0 246';
+  oldArc.set(d.id,end);
+  if(!reducedMotion&&start!==end&&arc.animate)arc.animate([{strokeDasharray:start},{strokeDasharray:end}],{duration:780,easing:'cubic-bezier(.15,.83,.3,1)'})
+ })
+}
+function updateRows(animate){
+ document.querySelectorAll('.disk').forEach(el=>el.setAttribute('aria-pressed',String(filter===el.dataset.disk)));
+ const focus=filter==='*'?'#d8ecff':accent(filter);
+ $('filters').style.setProperty('--selected',focus);
+ $('library').querySelectorAll('.row').forEach((row,n)=>{
+  const b=row.querySelector('[data-move]'),i=+b.dataset.move,g=data.games[i];
+  row.style.setProperty('--where',accent(g.drive));b.dataset.tone=String(data.drives.findIndex(d=>d.id===g.target)%palette.length);
+  row.querySelector('.gameText').setAttribute('aria-label','Сведения об игре '+g.name);
+  estimate(g,i);
+  if(animate&&!reducedMotion&&row.animate&&n<14)row.animate([{opacity:.1,transform:'translateY(7px)'},{opacity:1,transform:'none'}],{duration:280,delay:Math.min(100,n*15),fill:'backwards',easing:'cubic-bezier(.19,.85,.31,1)'})
+ });
+ hydrate()
+}
+function flowLights(j){
+ const a=j.source,b=j.target;
+ $('progress').style.setProperty('--c',accent(b));
+ document.querySelectorAll('.disk').forEach(d=>d.classList.toggle('running',!j.done&&[a,b].includes(d.dataset.disk)));
+ const path=$('traffic');
+ if(j.done||!a||!b){path.style.display='none';return}
+ const cards=[...$('drives').querySelectorAll('.disk')];
+ const from=cards.find(d=>d.dataset.disk===a),to=cards.find(d=>d.dataset.disk===b);
+ if(!from||!to){path.style.display='none';return}
+ const root=$('drives').getBoundingClientRect(),r=from.getBoundingClientRect(),t=to.getBoundingClientRect();
+ const x=r.left-root.left+r.width*.5,y=r.bottom-root.top,u=t.left-root.left+t.width*.5,v=t.bottom-root.top;
+ const key=[x,y,u,v].join();
+ if(path.dataset.key!==key){
+  path.dataset.key=key;
+  path.style.setProperty('--from',accent(a));path.style.setProperty('--to',accent(b));
+  const line=Math.abs(y-v)<3?'M'+x+' '+(y-3)+' Q'+x+' '+(y+10)+' '+(x+(u-x)*.12)+' '+(y+10)+' H'+(u-(u-x)*.12)+' Q'+u+' '+(v+10)+' '+u+' '+(v-3):'M'+x+' '+y+' C'+x+' '+(y+20)+' '+u+' '+(v-t.height-20)+' '+u+' '+(v-t.height);
+  path.innerHTML='<defs><linearGradient id="tint"><stop stop-color="'+accent(a)+'"/><stop offset="1" stop-color="'+accent(b)+'"/></linearGradient></defs><path d="'+line+'" stroke="url(#tint)" opacity=".55"/><path class="stream" d="'+line+'" stroke="white" pathLength="100"/>'
+ }
+ path.style.display=''
 }
 function showJob(j){
  const first=j.id!==lastTask?.id||j.done!==lastTask?.done;
+ if(LIVE&&j.spaces&&data.drives.some(d=>d.id in j.spaces&&d.free!==j.spaces[d.id])){
+  for(const d of data.drives)if(d.id in j.spaces)d.free=j.spaces[d.id];
+  for(const item of j.completed||[]){
+   const step=data.games.find(g=>g.home===item.home&&g.targets?.some(t=>t.dest===item.dest));
+   if(!step||step.path===item.dest)continue;
+   const dest=step.targets.find(t=>t.dest===item.dest);
+   const source=step.drive;step.path=item.dest;step.drive=dest.id;step.target=source;step.link=step.home!==item.dest;step.kind=step.link?'Junction':'Папка';
+  }
+  diskCards();draw(false)
+ }
  lastTask=j;
  const bar=$('progress');bar.hidden=false;
  if(first||!$('stage')){
@@ -2256,13 +3349,13 @@ function showJob(j){
   $('cancel').onclick=async()=>{
    try{
     if(lastTask.done){bar.hidden=true;light.redraw();return}
-    if(!LIVE){clearInterval(sim);showJob({...lastTask,done:true,phase:'Демо отменено',detail:'Игры остались на прежних местах.'});return}
+    if(!LIVE){clearInterval(sim);showJob({...lastTask,done:true,phase:'Демо отменено',detail:'Уже перенесено игр · '+lastTask.completed.length});return}
     $('cancel').disabled=true;await call('cancel',{id:lastTask.id})
    }catch(e){complain(e)}
   };
   hold(false);draw()
  }
- $('stage').textContent=j.name;
+ $('stage').textContent=(j.length>1?'Шаг '+j.index+' из '+j.length+' · ':'')+j.name;flowLights(j);
  $('phase').textContent=j.phase+(j.done?'':' · '+Math.floor(j.percent)+' %');
  $('phase').className='small'+(j.done?(j.ok?' good':' warning'):'');
  $('cancel').querySelector('.button-face').textContent=j.done?'Готово':'Отменить';$('cancel').disabled=!j.done&&!j.cancel;
@@ -2279,49 +3372,39 @@ function watch(){
    const j=await call('status');
    if(!j.id)throw Error('Операция не найдена.');
    showJob(j);
-   if(j.done){apply(await call('scan'));return}
+   if(j.done){if(j.ok&&j.length>1){filter='*';$('q').value=''}apply(await call('scan'));return}
    poll=setTimeout(check,550)
   }catch(e){complain(e);poll=setTimeout(check,3500)}
  };
  poll=setTimeout(check,450)
 }
-function simulate(g){
- const job={id:Date.now(),name:g.name,phase:'Копирование',detail:'Демонстрация · 2 потока',percent:1,cancel:true,done:false};
- showJob(job);
- const start=performance.now();
- sim=setInterval(()=>{
-  const t=Math.min(100,(performance.now()-start)/43);
-  if(t<100){showJob({...job,percent:t,phase:t<72?'Копирование':t<95?'Проверка':'Переключение пути',cancel:t<95});return}
-  clearInterval(sim);
-  const src=data.drives.find(d=>d.id===g.drive),dst=data.drives.find(d=>d.id===g.target);
-  src.free+=g.size;dst.free-=g.size;[g.dest,g.path]=[g.path,g.dest];[g.drive,g.target]=[g.target,g.drive];
-  g.link=!g.link;g.kind=g.link?'Junction':'Папка';filter='*';diskCards();
-  showJob({...job,phase:'Демо завершено',detail:g.link?'Сохранена одна ссылка.':'Старая ссылка снята. Новых ссылок нет.',ok:true,done:true})
- },70)
-}
 function options(){
  if(!cfg())return;
  const c=JSON.parse(JSON.stringify(cfg()));
- if(!Number.isFinite(c.bend))c.bend=100;
- const slider=(id,label,min,max)=>'<div class="tuning"><input type="range" id="'+id+'" min="'+min+'" max="'+max+'" aria-label="'+label+'" value="'+c[id]+'"><output id="out-'+id+'" for="'+id+'">'+c[id]+'%</output></div>';
+ for(const k of ['bend','depth','glint'])if(!Number.isFinite(c[k]))c[k]=100;
+ if(!Number.isFinite(c.angle))c.angle=48;
+ const slider=(id,label,min,max)=>'<div class="tuning"><input type="range" id="'+id+'" min="'+min+'" max="'+max+'" aria-label="'+label+'" value="'+c[id]+'"><output id="out-'+id+'" for="'+id+'">'+c[id]+(id==='angle'?'°':'%')+'</output></div>';
  const build=()=>{
   const edit=k=>action('Выбрать','data-pick="'+k+'" '+(LIVE?'':'disabled'));
   const check=(id,title,val,off=false)=>'<label class="check"><input type="checkbox" id="'+id+'" '+(val?'checked ':'')+(off?'disabled':'')+'><span>'+esc(title)+'</span></label>';
   modal('Настройки','<div class="box">'+(LIVE?check('wall','Использовать обои Windows',c.wall):'')
      +pair('Liquid Glass · '+light.renderer(),'Преломление',slider('bend','Преломление',0,160))
+     +pair('Профиль линзы','Толщина стекла',slider('depth','Толщина стекла',20,180))
+     +pair('0° · прямо','Наклон луча',slider('angle','Наклон луча',0,55))
+     +pair('Освещение','Блики',slider('glint','Блики',0,160))
      +pair('Оформление','Затемнение',slider('shade','Затемнение',15,80))+'</div>'+
-    '<p>Укажи библиотеки на SSD и HDD. Названия дисков в списке соответствуют этому выбору.</p>'+
+    '<p>Укажи папки игр на SSD и HDD. Для второго HDD добавь папку с другой буквой диска. Папки одного тома используют общее свободное место.</p>'+
     '<div class="box">'+pair('SSD · активные игры',c.ssd,edit('ssd'))+pair('HDD · хранение',c.hdd,edit('hdd'))+
     c.extra.map((x,i)=>pair('Дополнительная библиотека',x,'<button class="bare" aria-label="Убрать из списка" data-drop="'+i+'">'+icon('close',18)+'</button>')).join('')+
     '<div class="pair">'+action('Добавить папку','data-pick="extra" '+(LIVE?'':'disabled'))+'</div></div>'+
     '<div class="box">'+pair('Robocopy','Потоки копирования','<select id="threads" aria-label="Потоки копирования">'+[1,2,4,8,16].map(x=>'<option '+(x===c.threads?'selected':'')+'>'+x+'</option>').join('')+'</select>')+
     check('full','Сверять содержимое файлов по SHA-256',c.full)+'<p class="small">Полная проверка перечитывает обе копии. Быстрая сверяет структуру, размеры и время изменения и может пропустить повреждение данных.</p></div>'+
     (!LIVE?'<p>Это демо. Настройки сохраняются до сброса.</p>':'<p class="small">Если обои недоступны, используется встроенный фон. Очистка списка библиотек не удаляет файлы.</p>'));
-  closing=()=>light.adjust(cfg().shade,cfg().bend);
-  for(const id of ['shade','bend'])$(id).oninput=e=>{
+  closing=()=>light.adjust(cfg().shade,cfg().bend,cfg().depth,cfg().glint,cfg().angle);
+  for(const id of ['shade','bend','depth','glint','angle'])$(id).oninput=e=>{
    c[id]=Number(e.target.value);
-   $('out-'+id).textContent=c[id]+'%';
-   light.adjust(c.shade,c.bend)
+   $('out-'+id).textContent=c[id]+(id==='angle'?'°':'%');
+   light.adjust(c.shade,c.bend,c.depth,c.glint,c.angle)
   };
   if(LIVE)$('wall').onchange=e=>c.wall=e.target.checked;
   $('full').onchange=e=>c.full=e.target.checked;
@@ -2359,6 +3442,12 @@ function options(){
 if(!LIVE){
  const picker=document.createElement('input');
  picker.type='file';picker.accept='image/png,image/jpeg,image/webp,image/bmp';
+ const test=document.createElement('button');test.id='demoLines';test.className='glassbtn';
+ test.setAttribute('aria-pressed','false');test.setAttribute('aria-label','Тест стекла');
+ test.title='Показать или скрыть фон с прямыми линиями';
+ test.innerHTML='<svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M3 6h18M3 12c4 0 4 5 9 5s5-5 9-5M4 20h16"/></svg><span class="hideMobile">Тест стекла</span>';
+ test.onclick=()=>light.testLines(test.getAttribute('aria-pressed')!=='true');
+ $('demoWall').before(test);
  $('demoWall').hidden=false;
  $('demoWall').onclick=()=>picker.click();
  picker.onchange=async()=>{
@@ -2377,11 +3466,10 @@ $('lens').innerHTML=icon('search',17);$('x').innerHTML=icon('close',21);
 $('add').innerHTML=withIcon(LIVE?'plus':'gear',LIVE?'Добавить папку':'Настройки демо');
 $('legend').innerHTML=withIcon('link',LIVE?'Значок цепочки отмечает ссылку. Нажми на игру, чтобы увидеть оба пути.':'Демо с вымышленными данными. Файлы не изменяются.');
 $('q').oninput=draw;$('refresh').onclick=refresh;$('settings').onclick=options;
-$('filters').onclick=e=>{const b=e.target.closest('button');if(b){filter=b.dataset.which;draw()}};
+controls();
 $('library').onclick=e=>{
  const b=e.target.closest('button');if(!b)return;
  if(b.dataset.info!=null)info(data.games[b.dataset.info]);
- if(b.dataset.size!=null)sizeOf(data.games[b.dataset.size]);
  if(b.dataset.move!=null)prepare(data.games[b.dataset.move])
 };
 $('add').onclick=async()=>{

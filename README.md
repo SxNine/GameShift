@@ -7,7 +7,7 @@
 **Заканчивается место на SSD?** Перенесите несколько игр на HDD, освободите пространство и верните нужную игру обратно, когда она понадобится.
 
 \<p align="center">
-&#x20; \<img src="screenshots/main.webp" alt="Главное окно GameShift" width="100%">
+&#x20; \<img src="screenshots/main.png" alt="Главное окно GameShift" width="100%">
 \</p>
 
 ## ✨ Возможности
